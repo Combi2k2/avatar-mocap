@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Avatar mocap</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/app/style.css" />
+  </head>
+  <body>
+    <header class="top">
+      <h1>Avatar mocap</h1>
+      <p id="status" class="status" role="status">Stopped</p>
+    </header>
+    <p id="privacy" class="notice" role="note">
+      Video stays on this device: frames are tracked in this browser tab, never uploaded, and the
+      app loads nothing from the internet. Recordings are saved only when you press a save button.
+      <button id="privacy-ok" type="button">Got it</button>
+    </p>
+
+    <div class="layout">
+      <aside class="panel" aria-label="Settings">
+        <section aria-labelledby="source-heading">
+          <h2 id="source-heading">Source</h2>
+          <div class="segmented" role="radiogroup" aria-label="Source">
+            <label><input type="radio" name="source" value="camera" checked /> <span>Camera</span></label>
+            <label><input type="radio" name="source" value="file" /> <span>Video file</span></label>
+          </div>
+          <div id="camera-fields" class="fields">
+            <label>Camera
+              <select id="camera"><option value="">Default camera</option></select>
+            </label>
+            <label>Stereo camera
+              <select id="half">
+                <option value="">Off: the whole picture</option>
+                <option value="left">Left half</option>
+                <option value="right">Right half</option>
+              </select>
+            </label>
+          </div>
+          <div id="file-fields" class="fields" hidden>
+            <label>Video <input id="video-file" type="file" accept="video/*" /></label>
+            <p class="muted small">Played and tracked frame by frame, exactly as a live camera would be.</p>
+          </div>
+          <button id="start" class="primary" type="button">Start</button>
+        </section>
+
+        <section aria-labelledby="people-heading">
+          <h2 id="people-heading">People</h2>
+          <label>Follow at most
+            <select id="people">
+              <option value="1" selected>1 person</option>
+              <option value="2">2 people</option>
+              <option value="3">3 people</option>
+            </select>
+          </label>
+          <ol id="people-list" class="people"></ol>
+          <p class="muted small">Characters are GLB or VRM files with a humanoid skeleton. Uploads stay in this tab.</p>
+        </section>
+
+        <section aria-labelledby="view-heading">
+          <h2 id="view-heading">View</h2>
+          <div class="fields">
+            <label>Character view
+              <select id="view-mode">
+                <option value="camera">Camera: everyone, as filmed</option>
+                <option value="stage">Stage: main person, facing you</option>
+              </select>
+            </label>
+            <label class="check"><input id="mirror" type="checkbox" checked /> Mirror preview</label>
+            <label class="check"><input id="debug" type="checkbox" checked /> Tracking overlay and skeletons</label>
+          </div>
+        </section>
+
+        <details>
+          <summary>Tracking options</summary>
+          <div class="fields">
+            <label>Pose model
+              <select id="model">
+                <option value="auto">Auto (fits this device)</option>
+                <option value="lite">Lite</option>
+                <option value="full" selected>Full</option>
+                <option value="heavy">Heavy</option>
+              </select>
+            </label>
+            <label class="check"><input id="face" type="checkbox" checked /> Face</label>
+            <label class="check"><input id="hands" type="checkbox" checked /> Hands</label>
+            <label>Posture
+              <select id="posture">
+                <option value="">Auto</option>
+                <option value="standing">Standing</option>
+                <option value="seated">Seated</option>
+                <option value="upper-body">Upper body</option>
+              </select>
+            </label>
+            <label>Framing
+              <select id="framing">
+                <option value="full-body">Full body</option>
+                <option value="waist-up">Waist up</option>
+                <option value="head-shoulders">Head and shoulders</option>
+              </select>
+            </label>
+          </div>
+        </details>
+      </aside>
+
+      <div class="work">
+        <div class="views">
+          <figure class="view">
+            <div class="stage">
+              <video id="video" playsinline muted></video>
+              <canvas id="overlay"></canvas>
+              <p id="guide" class="guide" role="status" aria-live="polite"></p>
+              <p id="empty" class="empty">Choose a source and press Start</p>
+            </div>
+            <figcaption>Tracking</figcaption>
+          </figure>
+          <figure class="view">
+            <canvas id="avatar"></canvas>
+            <figcaption id="character">No character</figcaption>
+          </figure>
+        </div>
+
+        <div class="skeletons" id="debug-view">
+          <figure><canvas id="front" width="280" height="360"></canvas><figcaption>Main person, front: green observed, blue held, orange inferred</figcaption></figure>
+          <figure><canvas id="side" width="280" height="360"></canvas><figcaption>Side</figcaption></figure>
+        </div>
+
+        <section class="card" aria-labelledby="setup-heading">
+          <h2 id="setup-heading">Set up the main person</h2>
+          <ol class="steps">
+            <li>Stand 2 to 3 m from the camera, whole body in the picture, light on your face.</li>
+            <li><b>Calibrate</b>: hold a T-pose (arms out) for 3 seconds, so the skeleton matches you.</li>
+            <li><b>Teach my face</b> once and follow the prompts. It's saved in this browser.</li>
+            <li>Step to where the character looks right, and press <b>Recentre</b>.</li>
+          </ol>
+          <div class="controls">
+            <button id="calibrate" type="button" disabled>Calibrate (3 s)</button>
+            <button id="teach" type="button" disabled>Teach my face (27 s)</button>
+            <button id="recentre" type="button" disabled>Recentre</button>
+          </div>
+          <p id="calibration" class="muted"></p>
+          <p id="teach-prompt" role="status"></p>
+        </section>
+
+        <details id="mapping" class="card">
+          <summary>Bone mapping (person 1's character)</summary>
+          <p id="mapping-note" class="muted"></p>
+          <div id="mapping-rows" class="mapping"></div>
+          <div class="controls">
+            <button id="mapping-apply" type="button">Use this mapping</button>
+            <button id="mapping-reset" type="button">Forget my changes</button>
+          </div>
+        </details>
+
+        <details class="card">
+          <summary>Developer tools</summary>
+          <div class="controls">
+            <button id="record" type="button" disabled>Record</button>
+            <label>Compare logs <input id="logs" type="file" accept=".json" multiple /></label>
+          </div>
+          <p class="muted">Record saves a capture log: tracker numbers only, no pictures. It replays through the pipeline for tuning and regression tests.</p>
+          <div id="summary"></div>
+        </details>
+      </div>
+    </div>
+    <script type="module" src="/app/main.ts"></script>
+  </body>
+</html>

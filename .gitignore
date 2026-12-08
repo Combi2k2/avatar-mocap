@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+*.log
+.DS_Store
+tsconfig.tsbuildinfo
+apps/web/public/mediapipe/
+apps/web/public/characters/
+test-results/
+lab-output/

@@ -1,0 +1,1 @@
+import '@/capture/detection/worker';

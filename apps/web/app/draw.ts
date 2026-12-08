@@ -1,0 +1,120 @@
+import { isLandmarkObserved, type RawHand } from '@/capture';
+import {
+    forwardKinematics,
+    IDENTITY,
+    JOINT_COUNT,
+    JOINT_PARENTS,
+    type CaptureBody,
+    type JointState,
+    type MotionFrame,
+    type Skeleton,
+} from '@/schema';
+
+const SEEN = '#2f9e6e';
+const UNSEEN = '#d9822b';
+const STATE_COLORS: Record<JointState, string> = { observed: SEEN, persisted: '#3b7dd8', inferred: UNSEEN };
+
+const POSE_LINES = [
+    [11, 12], [11, 13], [13, 15], [15, 17], [15, 19], [12, 14], [14, 16], [16, 18], [16, 20],
+    [11, 23], [12, 24], [23, 24], [23, 25], [25, 27], [27, 29], [27, 31], [24, 26], [26, 28],
+    [28, 30], [28, 32],
+] as const;
+
+const FACE = '#35c7e0';
+const HAND = '#e04fb0';
+
+const HAND_LINES = [
+    [0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11],
+    [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17],
+] as const;
+
+function drawFace(canvas: HTMLCanvasElement, points: readonly number[]): void {
+    const context = canvas.getContext('2d')!;
+    context.fillStyle = FACE;
+    for (let i = 0; i < points.length; i += 3) {
+        context.fillRect(points[i]! * canvas.width - 1, points[i + 1]! * canvas.height - 1, 2, 2);
+    }
+}
+
+function drawHand(canvas: HTMLCanvasElement, { image }: RawHand): void {
+    const context = canvas.getContext('2d')!;
+    const x = (i: number) => image[i * 3]! * canvas.width;
+    const y = (i: number) => image[i * 3 + 1]! * canvas.height;
+    context.strokeStyle = HAND;
+    context.fillStyle = HAND;
+    context.lineWidth = 2;
+    for (const [a, b] of HAND_LINES) {
+        context.beginPath();
+        context.moveTo(x(a), y(a));
+        context.lineTo(x(b), y(b));
+        context.stroke();
+    }
+    for (let i = 0; i < 21; i++) context.fillRect(x(i) - 2, y(i) - 2, 4, 4);
+}
+
+export function drawOverlay(
+    canvas: HTMLCanvasElement,
+    body: CaptureBody | undefined,
+    face: readonly number[] | undefined,
+    hands: readonly (RawHand | undefined)[],
+): void {
+    const context = canvas.getContext('2d')!;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    if (face) drawFace(canvas, face);
+    for (const hand of hands) if (hand) drawHand(canvas, hand);
+    if (!body) return;
+    const { pos2d: points, conf: visibility } = body.landmarks;
+    const seen = (i: number) => isLandmarkObserved(points[i * 2]!, points[i * 2 + 1]!, visibility[i]!);
+    context.lineWidth = 3;
+    for (const [a, b] of POSE_LINES) {
+        context.strokeStyle = seen(a) && seen(b) ? SEEN : UNSEEN;
+        context.beginPath();
+        context.moveTo(points[a * 2]! * canvas.width, points[a * 2 + 1]! * canvas.height);
+        context.lineTo(points[b * 2]! * canvas.width, points[b * 2 + 1]! * canvas.height);
+        context.stroke();
+    }
+}
+
+/** Draws one person's pose, 33 x 4 image landmarks, in a single colour. */
+export function drawPerson(canvas: HTMLCanvasElement, image: ArrayLike<number>, colour: string, width = 3): void {
+    const context = canvas.getContext('2d')!;
+    context.lineWidth = width;
+    context.strokeStyle = colour;
+    for (const [a, b] of POSE_LINES) {
+        if (image[a * 4 + 3]! < 0.5 || image[b * 4 + 3]! < 0.5) continue;
+        context.beginPath();
+        context.moveTo(image[a * 4]! * canvas.width, image[a * 4 + 1]! * canvas.height);
+        context.lineTo(image[b * 4]! * canvas.width, image[b * 4 + 1]! * canvas.height);
+        context.stroke();
+    }
+}
+
+/** Draws people the tracker saw but isn't following, thin and grey. */
+export function drawOthers(canvas: HTMLCanvasElement, others: readonly number[][]): void {
+    for (const image of others) drawPerson(canvas, image, 'rgba(160, 160, 160, 0.8)', 2);
+}
+
+/** Draws the solved skeleton, with the viewer looking along -Z for front, and along -X for side. */
+export function drawSkeleton(
+    canvas: HTMLCanvasElement,
+    skeleton: Skeleton,
+    motion: MotionFrame,
+    axis: 0 | 2,
+): void {
+    const context = canvas.getContext('2d')!;
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    const { positions } = forwardKinematics(skeleton, motion.body.localRots, { pos: [0, 0, 0], rot: IDENTITY });
+    const scale = canvas.height / 2.2;
+    const x = (joint: number) => canvas.width / 2 + positions[joint * 3 + axis]! * scale;
+    const y = (joint: number) => canvas.height * 0.5 - positions[joint * 3 + 1]! * scale;
+
+    context.lineWidth = 3;
+    for (let joint = 1; joint < JOINT_COUNT; joint++) {
+        const parent = JOINT_PARENTS[joint]!;
+        context.strokeStyle = STATE_COLORS[motion.body.srcs[parent]!];
+        context.beginPath();
+        context.moveTo(x(parent), y(parent));
+        context.lineTo(x(joint), y(joint));
+        context.stroke();
+    }
+}
