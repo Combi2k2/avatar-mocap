@@ -17,10 +17,10 @@ import { AvatarView, loadCharacter, type Character } from '@/avatar';
 import { FaceDriver } from '@/face';
 import { Retargeter } from '@/retarget';
 import { detectVideo, once, seek as seekVideo, type DetectOptions, type Tracked } from './detect';
-import { drawOthers, drawOverlay, drawPerson, drawSkeleton } from '../app/draw';
+import { drawOverlay, drawPeople, drawSkeleton } from '../app/draw';
 import { TrackSolver } from './solve';
 
-export interface LabOptions {
+interface LabOptions {
     start: number;
     length: number;
     fps: number;
@@ -44,7 +44,7 @@ export interface LabOptions {
     onFrame?: (index: number, jpeg: string) => Promise<void> | void;
 }
 
-export interface LabResult {
+interface LabResult {
     log: string; // a capture log, for the eval tools
     frames: number;
     delegate: Device;
@@ -79,8 +79,6 @@ interface Person {
     driver: FaceDriver;
     solver: TrackSolver; // their filters, solver, joint limiter and leg
 }
-
-const PEOPLE_COLOURS = ['#2f9e6e', '#d9822b', '#3a6fb0'];
 
 function label(context: CanvasRenderingContext2D, text: string, x: number, y: number): void {
     context.font = '15px system-ui, sans-serif';
@@ -142,8 +140,8 @@ async function run(options: LabOptions): Promise<LabResult> {
     const facing = new Retargeter(character.rig, skeletons.body).facing;
     character.facing = facing;
     for (const one of crowd) one.facing = facing;
-    view.show(character, facing);
-    matched.showAll(crowd, facing);
+    view.show([character], facing);
+    matched.show(crowd, facing);
     matched.setMode('camera', aspect);
     const frames: LogFrame[] = [];
     const count = Math.floor(options.length * options.fps);
@@ -158,8 +156,8 @@ async function run(options: LabOptions): Promise<LabResult> {
         const logged = decodeCaptureLog(options.log);
         delegate = logged.meta.delegate;
         if (logged.frames.length < count) throw new Error(`The log holds ${logged.frames.length} frames, and this section is ${count}`);
-        for (const { t, timings, candidates } of logged.frames.slice(0, count)) {
-            results.push({ type: 'result', id: 0, people: [emptyMain(t)], timings, candidates: candidates ?? [] });
+        for (const { t, perf, cands } of logged.frames.slice(0, count)) {
+            results.push({ type: 'result', id: 0, people: [emptyMain(t)], timings: perf, candidates: cands ?? [] });
         }
     } else {
         const detected = await detectVideo(video, { start: options.start, length: options.length, fps: options.fps }, { model: options.model, hands: options.hands, face: options.face, people: options.people ?? MAX_PEOPLE, ...(options.perPerson && { perPerson: true }) } satisfies DetectOptions, (done, total, used) => say(`Tracking frame ${done} of ${total} · ${used} · ${options.model}`));
@@ -180,8 +178,8 @@ async function run(options: LabOptions): Promise<LabResult> {
         return logOf(
             results.map((result) => ({
                 ...result.people[0]!.rawFrame,
-                timings: { ...result.timings, latency: result.timings.total },
-                ...(result.candidates && { candidates: result.candidates }),
+                perf: { ...result.timings, latency: result.timings.total },
+                ...(result.candidates && { cands: result.candidates }),
             })),
         );
     }
@@ -231,15 +229,15 @@ async function run(options: LabOptions): Promise<LabResult> {
             if (slot === 0) {
                 frames.push({
                     ...raw,
-                    timings: { ...result.timings, latency: result.timings.total },
-                    ...(result.candidates && { candidates: result.candidates }),
+                    perf: { ...result.timings, latency: result.timings.total },
+                    ...(result.candidates && { cands: result.candidates }),
                 });
             }
             const retargeted = person.retargeter.apply(motion);
             const expression = person.driver.update(t, frame.face);
             crowd[slot]!.apply(retargeted);
             crowd[slot]!.applyFace(expression);
-            matched.place(slot, person.solver.place(frame, motion, (joint) => crowd[slot]!.jointDrop(joint)));
+            matched.place(slot, person.solver.place(frame));
             if (slot !== 0) return;
             // What a user does with the Recentre button once they're in place.
             if (!centred && motion.body.rootPos.some((value) => value !== 0)) {
@@ -256,8 +254,8 @@ async function run(options: LabOptions): Promise<LabResult> {
         if (!people[0]) {
             frames.push({
                 ...result.people[0]!.rawFrame,
-                timings: { ...result.timings, latency: result.timings.total },
-                ...(result.candidates && { candidates: result.candidates }),
+                perf: { ...result.timings, latency: result.timings.total },
+                ...(result.candidates && { cands: result.candidates }),
             });
             front.getContext('2d')!.clearRect(0, 0, front.width, front.height);
             side.getContext('2d')!.clearRect(0, 0, side.width, side.height);
@@ -269,8 +267,7 @@ async function run(options: LabOptions): Promise<LabResult> {
         const allHands = result.people.flatMap((p) => [p.rawFrame.leftHand, p.rawFrame.rightHand]).filter((hand) => hand !== undefined);
         const main = bodies.find(({ slot }) => slot === 0);
         drawOverlay(overlay, main?.frame.body, result.people[0]?.faceLandmarks, options.hands ? (allHands.length ? allHands : hands) : []);
-        for (const { slot, image } of bodies) if (image && slot !== 0) drawPerson(overlay, image, PEOPLE_COLOURS[slot % PEOPLE_COLOURS.length]!);
-        drawOthers(overlay, result.others ?? []);
+        drawPeople(overlay, bodies, result.others);
         view.render();
         matched.render();
         compose();

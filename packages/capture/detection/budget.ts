@@ -1,5 +1,5 @@
 // Falls back from GPU to CPU when the GPU runs slow.
-export type BudgetDecision = 'tryCPU' | 'keepCPU' | 'restoreGPU' | null;
+type BudgetDecision = 'tryCPU' | 'keepCPU' | 'restoreGPU' | null;
 
 const WARMUP_FRAMES = 5;
 const WINDOW_SAMPLES = 16;

@@ -2,42 +2,41 @@ import { BLENDSHAPE_NAMES, type BlendshapeName } from '@/schema';
 
 type Recipe = readonly (readonly [BlendshapeName, number])[];
 
-/** Common morph names, each built from the blendshapes that mean the same thing. */
-const ALIASES: Record<string, Recipe> = {
-    angry:      [['browDownLeft', 0.7], ['browDownRight', 0.7]],
-    surprised:  [['jawOpen', 0.7], ['browInnerUp', 0.6]],
-    sad:        [['mouthFrownLeft', 0.8], ['mouthFrownRight', 0.8]],
-    happy:      [['mouthSmileLeft', 0.7], ['mouthSmileRight', 0.7]],
-    joy:        [['mouthSmileLeft', 0.7], ['mouthSmileRight', 0.7]],
-    smile:      [['mouthSmileLeft', 0.7], ['mouthSmileRight', 0.7]],
-    blink:      [['eyeBlinkLeft', 1], ['eyeBlinkRight', 1]],
-    blinkleft:  [['eyeBlinkLeft', 1]],
-    blinkright: [['eyeBlinkRight', 1]],
-    mouthopen:  [['jawOpen', 1]],
-    aa:         [['jawOpen', 1]],
-    ou:         [['mouthPucker', 1]],
-    // Visemes and moods as VRM names them, in both versions.
-    a:          [['jawOpen', 1]],
-    ih:         [['jawOpen', 0.3], ['mouthStretchLeft', 0.5], ['mouthStretchRight', 0.5]],
-    i:          [['jawOpen', 0.3], ['mouthStretchLeft', 0.5], ['mouthStretchRight', 0.5]],
-    u:          [['mouthPucker', 1]],
-    ee:         [['jawOpen', 0.4], ['mouthSmileLeft', 0.3], ['mouthSmileRight', 0.3]],
-    e:          [['jawOpen', 0.4], ['mouthSmileLeft', 0.3], ['mouthSmileRight', 0.3]],
-    oh:         [['jawOpen', 0.5], ['mouthFunnel', 1]],
-    o:          [['jawOpen', 0.5], ['mouthFunnel', 1]],
-    relaxed:    [['mouthSmileLeft', 0.4], ['mouthSmileRight', 0.4]],
-    fun:        [['mouthSmileLeft', 0.4], ['mouthSmileRight', 0.4]],
-    sorrow:     [['mouthFrownLeft', 0.8], ['mouthFrownRight', 0.8]],
-    blinkl:     [['eyeBlinkLeft', 1]],
-    blinkr:     [['eyeBlinkRight', 1]],
-    // Moods painted-face models name their cards by.
-    anger:      [['browDownLeft', 0.7], ['browDownRight', 0.7]],
-    euphoria:   [['jawOpen', 0.6], ['mouthSmileLeft', 0.3], ['mouthSmileRight', 0.3]],
-    closure:    [['eyeBlinkLeft', 0.45], ['eyeBlinkRight', 0.45]],  // both eyes; a wink alone stays under ON
-    closed:     [['eyeBlinkLeft', 0.45], ['eyeBlinkRight', 0.45]],
-};
-
 const clean = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Base drivers and the words that name them; a word ending in * is a prefix: clos* = close, closed, closure. */
+const DRIVERS: readonly (readonly [readonly string[], Recipe])[] = [
+    [['angry', 'anger', 'mad', 'serious', 'rage'],        [['browDownLeft', 0.7], ['browDownRight', 0.7]]],
+    [['surpris*', 'shock*', 'explod*', 'wow'],            [['jawOpen', 0.7], ['browInnerUp', 0.6]]],
+    [['sad', 'sorrow', 'cry', 'crying', 'worr*'],         [['mouthFrownLeft', 0.8], ['mouthFrownRight', 0.8]]],
+    [['happy', 'joy', 'euphoria', 'smil*'],               [['mouthSmileLeft', 0.7], ['mouthSmileRight', 0.7]]],
+    [['relax*', 'fun', 'funny'],                          [['mouthSmileLeft', 0.4], ['mouthSmileRight', 0.4]]],
+    [['laugh*', 'excite*', 'sing', 'singing'],            [['jawOpen', 0.6], ['mouthSmileLeft', 0.3], ['mouthSmileRight', 0.3]]],
+    [['blink', 'clos*', 'wink', 'sleep*'],                [['eyeBlinkLeft', 1], ['eyeBlinkRight', 1]]],
+    // Visemes, as VRM names them in both versions.
+    [['aa', 'a', 'mouthopen'],                            [['jawOpen', 1]]],
+    [['ih', 'i'],                                         [['jawOpen', 0.3], ['mouthStretchLeft', 0.5], ['mouthStretchRight', 0.5]]],
+    [['ou', 'u'],                                         [['mouthPucker', 1]]],
+    [['ee', 'e'],                                         [['jawOpen', 0.4], ['mouthSmileLeft', 0.3], ['mouthSmileRight', 0.3]]],
+    [['oh', 'o'],                                         [['jawOpen', 0.5], ['mouthFunnel', 1]]],
+];
+const NEUTRAL = ['base', 'default', 'neutral', 'normal', 'idle'];
+
+const matches = (name: string, words: readonly string[]) =>
+    words.some((word) => (word.endsWith('*') ? name.startsWith(word.slice(0, -1)) : name === word));
+
+/** A neutral name: Base, Default. */
+export const isNeutral = (name: string) => matches(clean(name), NEUTRAL);
+
+/** The recipe a name means; a side at its end (blinkLeft, blinkR) keeps that side only. */
+function recipeOf(name: string): Recipe | undefined {
+    const recipe = DRIVERS.find(([words]) => matches(name, words))?.[1];
+    if (recipe) return recipe;
+    const [, base, side] = name.match(/^(.+?)(left|right|l|r)$/) ?? [];
+    const other = side?.startsWith('l') ? 'Right' : 'Left';
+    return base ? recipeOf(base)?.filter(([shape]) => !shape.endsWith(other)) : undefined;
+}
+
 const ARKIT = new Map<string, number>(BLENDSHAPE_NAMES.map((name, i) => [clean(name), i]));
 
 export interface MorphLink {
@@ -52,8 +51,9 @@ export function linkMorphs(morphs: readonly string[]): MorphLink[] {
         const name = clean(morph);
         const direct = ARKIT.get(name);
         if (direct !== undefined && name !== 'neutral') links.push({ morph, recipe: [[direct, 1]] });
-        else if (ALIASES[name]) {
-            links.push({ morph, recipe: ALIASES[name].map(([shape, weight]) => [BLENDSHAPE_NAMES.indexOf(shape), weight]) });
+        else {
+            const recipe = recipeOf(name);
+            if (recipe?.length) links.push({ morph, recipe: recipe.map(([shape, weight]) => [BLENDSHAPE_NAMES.indexOf(shape), weight]) });
         }
     }
     return links;

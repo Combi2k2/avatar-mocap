@@ -1,7 +1,7 @@
 /** Small vector and quaternion maths on plain tuples. Quaternions are [x, y, z, w]. */
 
 export type Vec3 = readonly [number, number, number];
-export type Quat = readonly [number, number, number, number];
+type Quat = readonly [number, number, number, number];
 
 /** A position and a rotation in world space. */
 export interface Transform {

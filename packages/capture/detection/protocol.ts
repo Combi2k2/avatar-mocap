@@ -10,16 +10,16 @@ export interface Timings {
     pose: number;
     face: number;
     hands: number;
-    total: number;      // all worker time, smoothing included
-    latency: number;    // frame shown to result back on the page
+    total: number;              // all worker time, smoothing included
+    latency: number;            // frame shown to result back on the page
 }
 
 /** A body MediaPipe found, before tracking. */
 export interface Candidate {
-    image: number[];    // 33 x (x, y, z, visibility)
-    world: number[];    // 33 x (x, y, z)
-    boxes?: number[];   // per-person crop: [x, y, w, h], 0-1 image units
-    score?: number;     // person detector's score, 0-1
+    image: number[];            // 33 x (x, y, z, visibility)
+    world: number[];            // 33 x (x, y, z)
+    boxes?: number[];           // per-person crop: [x, y, w, h], 0-1 image units
+    score?: number;             // person detector's score, 0-1
 }
 
 export interface TrackingConfig {
@@ -34,41 +34,39 @@ export interface TrackingConfig {
 }
 
 export const DEFAULT_TRACKING: TrackingConfig = {
-    model: 'full',
-    face: true,
-    hands: false,
-    faceEvery: 1,
+    model:      'full',
+    face:       true,
+    hands:      false,
+    faceEvery:  1,
     handsEvery: 2,
-    people: 1,
+    people:     1,
 };
 
 /** A slot in a `result`: every followed slot, and slot 0 always. */
 export interface PersonResult {
-    slot: number;           // 0 is the main person
-    fresh: boolean;         // a new person took the slot: reset their motion
-    rawFrame: RawFrame;     // detections, before smoothing
-    capFrame: CaptureFrame; // smoothed
+    slot: number;               // 0 is the main person
+    fresh: boolean;             // a new person took the slot: reset their motion
+    rawFrame: RawFrame;         // detections, before smoothing
+    capFrame: CaptureFrame;     // smoothed
     faceLandmarks?: number[];   // 478 x 3; not logged
 }
 
 export type ToWorker =
-    | { type: 'init'; assetBase: string; config: TrackingConfig }
-    | { type: 'configure'; config: TrackingConfig }
-    | { type: 'frame'; frame: VideoFrame | ImageBitmap; t: number; id: number }
-    | { type: 'findFace'; image: ImageBitmap };
+    | { type: 'init';   assetBase: string; config: TrackingConfig }
+    | { type: 'config'; config: TrackingConfig }
+    | { type: 'frame';  frame: VideoFrame | ImageBitmap; t: number; id: number };
 
 export type FromWorker =
-    | { type: 'ready'; delegate: Device }
+    | { type: 'model';    model: Model }        // the requested model failed to load; this one is used
+    | { type: 'error';    message: string }
+    | { type: 'ready';    delegate: Device }
     | { type: 'delegate'; delegate: Device }
-    | { type: 'model'; model: Model }   // the requested model failed to load; this one is used
+    | { type: 'consumed'; id: number }
     | {
         type: 'result';
         id: number;
-        people: PersonResult[];         // in slot order; people[0] is slot 0
-        others?: number[][];            // bodies seen but not followed, 33 x 4; not logged
-        candidates?: Candidate[];    // with `logCandidates`
-        timings: Omit<Timings, 'latency'>;  // the page adds latency
-    }
-    | { type: 'consumed'; id: number }
-    | { type: 'faceFound'; landmarks: number[] | null }   // 478 x 3
-    | { type: 'error'; message: string };
+        people: PersonResult[];                 // in slot order; people[0] is slot 0
+        others?: number[][];                    // bodies seen but not followed, 33 x 4; not logged
+        candidates?: Candidate[];               // with `logCandidates`
+        timings: Omit<Timings, 'latency'>;      // the page adds latency
+    };

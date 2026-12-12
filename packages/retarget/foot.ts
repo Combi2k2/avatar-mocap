@@ -1,6 +1,6 @@
 import { MathUtils, Quaternion, Vector3 } from 'three';
 
-export interface FootPoseOptions {
+interface FootPoseOptions {
     downHeight: number;    // leg lengths above the floor: lower than this, the foot is down
     upHeight: number;      // higher than this, it's up again (the gap stops flicker)
     flatTolerance: number; // radians: a foot down but tilted more than this is left as measured
@@ -8,7 +8,7 @@ export interface FootPoseOptions {
     gapSeconds: number;    // after a longer gap between frames, no easing
 }
 
-export const DEFAULT_FOOT_POSE: FootPoseOptions = {
+const DEFAULT_FOOT_POSE: FootPoseOptions = {
     downHeight: 0.05,
     upHeight: 0.1,
     flatTolerance: (75 * Math.PI) / 180,

@@ -1,140 +1,114 @@
-import { HAND_JOINT_NAMES, type HandJointName, type JointName } from '@/schema';
+// Matches a character's bones to our joints by name.
+import type { FingerMap } from '@/retarget';
+import {
+    HAND_JOINT_INDEX,
+    type HandJointName,
+    type JointName
+} from '@/schema';
 
-/** Words that name the same limb bone across Mixamo, VRM, Unreal, Rigify, CC and plain rigs. */
-const LIMB_WORDS: Record<string, string> = {
-    shoulder: 'collar',
-    clavicle: 'collar',
-    arm: 'shoulder',
-    upperarm: 'shoulder',
-    elbow: 'elbow',
-    forearm: 'elbow',
-    lowerarm: 'elbow',
-    hand: 'wrist',
-    palm2: 'wrist', // a rig with one palm bone per pair of fingers
-    hip: 'hip',
-    upleg: 'hip',
-    upperleg: 'hip',
-    thigh: 'hip',
-    leg: 'knee',
-    knee: 'knee',
-    kneeupper: 'knee', // League of Legends: KneeUpper, then a second KneeLower bone
-    lowerleg: 'knee',
-    calf: 'knee',
-    shin: 'knee',
-    foot: 'ankle',
-    toebase: 'foot',
-    toe: 'foot',
-    ball: 'foot',
-};
+type Side = 'left' | 'right';
 
-const CENTRE_WORDS: Record<string, JointName> = {
-    hips: 'pelvis',
-    pelvis: 'pelvis',
-    neck: 'neck',
-    neck01: 'neck',
-    necktwist01: 'neck', // Character Creator
-    head: 'head',
-};
+const LIMBS = wordMap({
+    collar:   'shoulder clavicle',
+    shoulder: 'arm upperarm',
+    elbow:    'elbow forearm lowerarm',
+    wrist:    'hand palm2',                             // palm2: rigs with a palm bone per two fingers
+    hip:      'hip upleg upperleg thigh',
+    knee:     'knee leg lowerleg calf shin kneeupper',  // kneeupper: League of Legends
+    ankle:    'foot',
+    foot:     'toe toebase ball',
+});
+const CENTRES = wordMap({
+    pelvis: 'hips pelvis',
+    neck:   'neck neck01 necktwist01',                  // necktwist01: Character Creator
+    head:   'head',
+});
+const SPINE  = /^(spine\d*|chest|upperchest|abdomen|torso|waist)$/;
+const JAW    = /^(jaw|jawroot|lowerjaw|jaw01)$/;
+const EYE    = /^(eye|eyeball|faceeye|facialeye)$/;
+const FINGER = /^(?:hand|f)?(thumb|index|middle|ring|pinky|pinkie|little)(?:finger)?(?:0?([1-4])|(metacarpal|proximal|intermediate|distal))$/;
 
-/** Rigs number their spines differently, so these are put in order by the hierarchy instead. */
-const SPINE_WORD = /^(spine\d*|chest|upperchest|abdomen|torso|waist)$/;
+const PREFIX = /^(.*:|mixamorig\d*_?|j_bip_c_|j_bip_|j_adj_|def-|bip0?1_?|cc_base_)/i;
+const SIDES: readonly [Side, RegExp][] = [
+    ['left',  /^left[_.\- ]?|^l[_.\-]|[_.\- ](l|left)$/],
+    ['right', /^right[_.\- ]?|^r[_.\-]|[_.\- ](r|right)$/],
+];
 
-const PREFIXES = /^(.*:|mixamorig\d*_?|j_bip_c_|j_bip_|j_adj_|def-|bip0?1_?|cc_base_)/i;
-
-interface ParsedName {
-    side: 'left' | 'right' | null;
-    word: string;
+/** Word to joint, from each joint's words. */
+function wordMap<Joint extends string>(words: Record<Joint, string>): ReadonlyMap<string, Joint> {
+    return new Map((Object.keys(words) as Joint[]).flatMap((joint) =>
+        words[joint].split(' ').map((word): [string, Joint] => [word, joint])));
 }
 
-export function parseBoneName(name: string): ParsedName {
-    // GLTFLoader adds _1 when a bone shares its name with a mesh.
-    const stripped = name.replace(PREFIXES, '').replace(/_\d+$/, '');
-    // GLTFLoader removes dots, so Foot.L arrives as FootL. Only a capital after a lowercase letter
-    // or digit counts as a side, so words like Tail and Ball are left alone.
-    const joined = /^(.*[a-z0-9])([LR])$/.exec(stripped);
-    if (joined) {
-        return { side: joined[2] === 'L' ? 'left' : 'right', word: joined[1]!.toLowerCase().replace(/[^a-z0-9]/g, '') };
+/** A bone name's side and bare word: `mixamorig:LeftForeArm` is left, forearm. */
+function parseBoneName(name: string): { side: Side | null; word: string } {
+    const bare = (text: string) => text.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const base = name.replace(PREFIX, '').replace(/_\d+$/, '');     // GLTFLoader adds _1 to a repeated name
+
+    const joined = /^(.*[a-z0-9])([LR])$/.exec(base);               // and turns Foot.L into FootL
+    if (joined) return { side: joined[2] === 'L' ? 'left' : 'right', word: bare(joined[1]!) };
+
+    const lower = base.toLowerCase();
+    for (const [side, mark] of SIDES) {
+        if (mark.test(lower)) return { side, word: bare(lower.replace(mark, '')) };
     }
-    const clean = stripped.toLowerCase();
-    const patterns: ['left' | 'right', RegExp][] = [
-        ['left', /^left[_.\- ]?|^l[_.\-]|[_.\- ]l$|[_.\- ]left$/],
-        ['right', /^right[_.\- ]?|^r[_.\-]|[_.\- ]r$|[_.\- ]right$/],
-    ];
-    for (const [side, pattern] of patterns) {
-        if (pattern.test(clean)) return { side, word: clean.replace(pattern, '').replace(/[^a-z0-9]/g, '') };
-    }
-    return { side: null, word: clean.replace(/[^a-z0-9]/g, '') };
+    return { side: null, word: bare(lower) };
 }
 
-/** Matches bones to joints by name. The first bone for a joint wins, so list parents first. */
+/** Each body joint's bone. The first match wins, so list parents first. */
 export function mapBones(names: readonly string[]): Partial<Record<JointName, number>> {
     const joints: Partial<Record<JointName, number>> = {};
     const spine: number[] = [];
 
     names.forEach((name, bone) => {
         const { side, word } = parseBoneName(name);
-        let joint: JointName | undefined;
-        if (side && LIMB_WORDS[word]) joint = `${side}_${LIMB_WORDS[word]}` as JointName;
-        else if (!side && CENTRE_WORDS[word]) joint = CENTRE_WORDS[word];
-        else if (!side && SPINE_WORD.test(word)) spine.push(bone);
-        // A rig with both a clavicle and a shoulder bone means the upper arm by shoulder.
-        if (side && word === 'shoulder' && joints[`${side}_collar`] !== undefined) joint = `${side}_shoulder`;
-        if (joint && joints[joint] === undefined) joints[joint] = bone;
+        if (!side) {
+            const centre = CENTRES.get(word);
+            if (centre) joints[centre] ??= bone;
+            else if (SPINE.test(word)) spine.push(bone);
+            return;
+        }
+        let limb = LIMBS.get(word);
+        if (word === 'shoulder' && joints[`${side}_collar`] !== undefined) limb = 'shoulder'; // after a clavicle, the upper arm
+        if (limb) joints[`${side}_${limb}`] ??= bone;
     });
 
-    // Rigify numbers its neck and head as more spine bones: spine.004 to spine.006.
+    // Rigify's pelvis, neck and head are spine bones too.
     if (joints.head === undefined && spine.length >= 4) {
         joints.head = spine.pop()!;
-        // With seven, two are neck bones, and the lower one is the neck joint.
-        const neckBones = spine.length >= 6 ? spine.splice(-2) : spine.splice(-1);
-        if (joints.neck === undefined) joints.neck = neckBones[0]!;
-        if (joints.pelvis === undefined && spine.length >= 3) joints.pelvis = spine.shift()!;
+        const neck = spine.splice(spine.length >= 6 ? -2 : -1);
+        joints.neck ??= neck[0]!;
+        if (spine.length >= 3) joints.pelvis ??= spine.shift()!;
     }
 
-    if (spine.length === 1) {
-        joints.spine3 = spine[0]!;
-    } else if (spine.length === 2) {
-        [joints.spine1, joints.spine3] = spine;
-    } else if (spine.length > 2) {
-        joints.spine1 = spine[0]!;
-        joints.spine2 = spine[Math.floor((spine.length - 1) / 2)]!;
-        joints.spine3 = spine.at(-1)!;
-    }
+    const count = spine.length;
+    if (count > 0) joints.spine3 = spine[count - 1]!;
+    if (count > 1) joints.spine1 = spine[0]!;
+    if (count > 2) joints.spine2 = spine[(count - 1) >> 1]!;
     return joints;
 }
 
-/**
- * Finger names across rigs, as `parseBoneName` leaves them: Mixamo's HandIndex1, VRM's Index1
- * and IndexProximal, Unreal's index_01, Rigify's f_index.01, CC's Index1, and plain ones.
- */
-const FINGER_WORD =
-    /^(?:hand|f)?(thumb|index|middle|ring|pinky|pinkie|little)(?:finger)?(?:0?([1-4])|(metacarpal|proximal|intermediate|distal))$/;
-
-const FINGER_NAMES: Record<string, string> = { pinkie: 'pinky', little: 'pinky' };
-
-/** Which of the three canonical joints a named finger bone is, or null for tips and extras. */
-function fingerJoint(word: string): HandJointName | null {
-    const match = FINGER_WORD.exec(word);
-    if (!match) return null;
-    const finger = FINGER_NAMES[match[1]!] ?? match[1]!;
-    let number: number;
-    if (match[2]) number = Number(match[2]);
-    else if (finger === 'thumb') number = { metacarpal: 1, proximal: 2, distal: 3 }[match[3] as 'metacarpal'] ?? 0;
-    else number = { proximal: 1, intermediate: 2, distal: 3 }[match[3] as 'proximal'] ?? 0;
-    if (number < 1 || number > 3) return null;
-    const name = `${finger}${number}`;
-    return (HAND_JOINT_NAMES as readonly string[]).includes(name) ? (name as HandJointName) : null;
-}
-
-export type FingerMaps = { left: Partial<Record<HandJointName, number>>; right: Partial<Record<HandJointName, number>> };
-
-/** Matches finger bones by name. Rigs without fingers get two empty maps. */
-export function mapFingers(names: readonly string[]): FingerMaps {
-    const maps: FingerMaps = { left: {}, right: {} };
+/** Each finger joint's bone. */
+export function mapFingers(names: readonly string[]): Record<Side, FingerMap> {
+    const maps: Record<Side, FingerMap> = { left: {}, right: {} };
     names.forEach((name, bone) => {
         const { side, word } = parseBoneName(name);
-        const joint = side && fingerJoint(word);
-        if (side && joint && maps[side][joint] === undefined) maps[side][joint] = bone;
+        const [, finger, digit, part] = FINGER.exec(word) ?? [];
+        if (!side || !finger) return;
+        const parts = finger === 'thumb' ? ['metacarpal', 'proximal', 'distal'] : ['proximal', 'intermediate', 'distal'];
+        const joint = finger.replace(/pinkie|little/, 'pinky') + (digit ?? parts.indexOf(part!) + 1);
+        if (joint in HAND_JOINT_INDEX) maps[side][joint as HandJointName] ??= bone;
     });
     return maps;
+}
+
+/** Finds the jaw and eye bones, for faces they move. */
+export function mapFaceBones(names: readonly string[]): { jaw?: number; leftEye?: number; rightEye?: number } {
+    const bones: { jaw?: number; leftEye?: number; rightEye?: number } = {};
+    names.forEach((name, bone) => {
+        const { side, word } = parseBoneName(name);
+        if (JAW.test(word)) bones.jaw ??= bone;
+        if (side && EYE.test(word)) bones[`${side}Eye`] ??= bone;
+    });
+    return bones;
 }

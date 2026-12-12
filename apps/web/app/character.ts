@@ -1,13 +1,12 @@
-// The characters: one per person followed. Person 1's is the main character (the stage, its bone
-// mapping, the face); everyone else's only shows in the camera view.
+// The characters: one per person followed, each moved by its own solver and face. Person 1's is the
+// main character: the stage fits it, and the calibration and bone mapping are its.
 import type { PersonResult } from '@/capture';
-import type { Skeleton } from '@/schema';
-import { cameraPlace, loadCharacter, measureLeg, type Character } from '@/avatar';
+import type { MotionFrame } from '@/schema';
+import { loadCharacter, makePlaceFrame, type Character } from '@/avatar';
 import { FaceDriver } from '@/face';
 import { MissingBonesError, Retargeter } from '@/retarget';
 import { BodySolver, BoneLengthEstimator } from '@/solver';
 import { Quaternion } from 'three';
-import { prepareFace } from './face';
 import { readMapping, renderMapping, saveMapping, savedMapping } from './mapping';
 import { app, aspect, element, robotUrl, view } from './state';
 
@@ -21,103 +20,120 @@ const mappingNote = element('mapping-note');
 /** Every character on offer: the robot, then whatever was uploaded this visit. */
 const catalogue: { name: string; url: string }[] = [];
 /** Each person's character, as an index into `catalogue`. */
-const chosen = [0, 0, 0];
+const chosen: number[] = [];
 
-/** Another person followed (slot 1 and up), shown only in the camera view. */
-interface Extra {
-    url: string;
+/** One person followed, and their character. */
+interface Person {
+    url: string;                    // the one chosen
+    name: string;                   // the one shown
     character: Character;
-    person: { solver: BodySolver; retargeter: Retargeter | null; driver: FaceDriver } | null;
-    leg: number;
+    retargeter: Retargeter | null;  // null when the model can't take a body; its head may still turn
+    missing: string[];              // the joints it has no bone for, then
+    solver: BodySolver;             // their tracking to motion, anew when someone new takes the slot
+    driver: FaceDriver;
 }
-let extras: Extra[] = [];
-let extrasLoad = 0;
-let mainLeg = 0;
+let people: Person[] = [];
+let loading = 0;
 
-/** Builds a retargeter from a skeleton to a character, or null if the model can't take a body. */
-function retargeterOf(character: Character, user: Skeleton): Retargeter | null {
+/** Everyone but the user, who may calibrate, has typical bones. */
+const TYPICAL = new BoneLengthEstimator().skeletons();
+const skeletonsFor = (slot: number) => (slot === 0 ? app.skeletons : TYPICAL);
+const tracking = (slot: number) => ({ solver: new BodySolver(skeletonsFor(slot), { imageAspect: aspect() }), driver: new FaceDriver() });
+
+/** Fits a character to a person's skeleton, turning it to face us, and starts their tracking afresh. */
+function fit(character: Character, slot: number): Pick<Person, 'retargeter' | 'missing' | 'solver' | 'driver'> {
+    let retargeter: Retargeter | null = null;
+    let missing: string[] = [];
     try {
-        return new Retargeter(character.rig, user);
+        retargeter = new Retargeter(character.rig, skeletonsFor(slot).body);
     } catch (error) {
-        if (error instanceof MissingBonesError) return null;
-        throw error;
+        if (!(error instanceof MissingBonesError)) throw error;
+        missing = error.missing.map((joint) => joint.replaceAll('_', ' '));
     }
+    character.facing = retargeter?.facing ?? new Quaternion();
+    return { retargeter, missing, ...tracking(slot) };
 }
 
-/** The main character's retargeter for a skeleton. */
-export function retargeterFor(user: Skeleton): Retargeter | null {
-    return app.character && retargeterOf(app.character, user);
+/** Fits everyone again: after calibrating, remapping, or starting the source. */
+export function refitPeople(): void {
+    people.forEach((person, slot) => Object.assign(person, fit(person.character, slot)));
+    showCharacters();
+    describeMain();
 }
 
-function missingJoints(): string[] {
-    try {
-        if (app.character) new Retargeter(app.character.rig, app.skeletons.body);
-        return [];
-    } catch (error) {
-        return error instanceof MissingBonesError ? error.missing.map((joint) => joint.replaceAll('_', ' ')) : [];
-    }
+/** Recentres everyone where they stand. */
+export function recentre(): void {
+    for (const { retargeter } of people) retargeter?.recentre();
 }
 
-function describeCharacter(): void {
-    const { character, characterName } = app;
-    if (!character) return;
-    if (app.headOnly) {
-        characterLabel.textContent =
-            `${characterName}: ${character.summary}. Only the head moves: this model lacks bones for ` +
-            `${missingJoints().join(', ')}. Map them under Bone mapping to drive the body.`;
-    } else characterLabel.textContent = `${characterName}: ${character.summary}`;
+/** Shows everyone followed, in a row on the stage or as the camera saw them. */
+function showCharacters(): void {
+    const main = people[0];
+    if (!main) return;
+    view.show(people.map(({ character }) => character), main.character.facing);
+    if (viewMode.value === 'camera' && main.retargeter) view.setMode('camera', aspect());
+    else view.setMode('stage');
 }
 
-export function resetRetargeter(): void {
-    const { character } = app;
-    if (!character) return;
-    app.retargeter = retargeterFor(app.skeletons.body);
-    app.headOnly = !app.retargeter && character.hasHead;
-    character.facing = app.retargeter?.facing ?? new Quaternion();
-    if (app.retargeter || app.headOnly) showCharacters();
-    describeCharacter();
+/** What the main character is and can do, and its bone mapping. */
+function describeMain(): void {
+    const main = people[0];
+    if (!main) return;
+    const { name, character, retargeter, missing } = main;
+    characterLabel.textContent = retargeter ? `${name}: ${character.summary}`
+        : character.hasHead ? `${name}: ${character.summary}. Only the head moves: this model lacks bones for ${missing.join(', ')}. Map them under Bone mapping to drive the body.`
+        : `${name} can't be used yet: ${missing.join(', ')} have no bone, and there's no head. Map them under Bone mapping.`;
+    if (!retargeter && !character.hasHead) element<HTMLDetailsElement>('mapping').open = true;
     renderMapping(mappingRows, mappingNote, character);
 }
 
-export const cameraView = () => viewMode.value === 'camera' && !!app.retargeter;
-
-/** Shows the main character alone on the stage, or everyone followed as the camera saw them. */
-export function showCharacters(): void {
-    const { character } = app;
-    if (!character) return;
-    if (cameraView()) {
-        for (const extra of extras) extra.character.facing = character.facing;
-        view.showAll([character, ...extras.map((extra) => extra.character)], character.facing);
-        view.setMode('camera', aspect());
-    } else {
-        view.show(character, character.facing);
-        view.setMode('stage');
-    }
+/** Loads each person's character, keeping the ones that haven't changed, except `reload`'s. */
+export async function loadCharacters(reload?: number): Promise<void> {
+    const load = ++loading;
+    const next = await Promise.all(Array.from({ length: Number(peopleCount.value) }, async (_, slot): Promise<Person> => {
+        const { name, url } = catalogue[chosen[slot] ?? 0]!;
+        const kept = people[slot];
+        if (kept?.url === url && slot !== reload) return kept;
+        // A model that won't load leaves the robot in its place, so every slot keeps a character.
+        let note = '';
+        const character = await loadCharacter(url).catch((error: unknown) => {
+            note = `Can't be used, showing the robot: ${error instanceof Error ? error.message : String(error)}`;
+            return loadCharacter(robotUrl());
+        });
+        const saved = savedMapping(character);
+        if (saved) character.remap(saved);
+        const person: Person = { url, name: note ? 'Robot' : name, character, ...fit(character, slot) };
+        if (slot && !person.retargeter) note ||= character.hasHead ? 'Only the head moves: this model has no humanoid body.' : 'This model has no humanoid body to drive.';
+        noteFor(slot, note);
+        return person;
+    }));
+    if (load !== loading) return; // a newer choice is loading
+    people = next;
+    showCharacters();
+    describeMain();
 }
 
-/** Loads each extra person's character, keeping the ones that haven't changed. */
-export async function loadExtras(): Promise<void> {
-    const wanted = cameraView() ? Number(peopleCount.value) - 1 : 0;
-    const urls = Array.from({ length: wanted }, (_, i) => catalogue[chosen[i + 1]!]!.url);
-    const load = ++extrasLoad;
-    const next = await Promise.all(
-        urls.map(async (url, i): Promise<Extra> => {
-            const kept = extras[i];
-            if (kept?.url === url) return kept;
-            const robot = catalogue[0]!.url;
-            // A model that won't load leaves the robot in its place, so every slot keeps a character.
-            const copy = await loadCharacter(url).catch(async (error: unknown) => {
-                noteFor(i + 1, `Can't be used, showing the robot: ${error instanceof Error ? error.message : String(error)}`);
-                return loadCharacter(robot);
-            });
-            const saved = savedMapping(copy);
-            if (saved) copy.remap(saved);
-            return { url, character: copy, person: null, leg: 0 };
-        }),
-    );
-    if (load !== extrasLoad) return; // a newer choice is loading
-    extras = next;
-    showCharacters();
+/** Moves each person's character to their tracking and places them as the camera saw them; returns the main person's motion. */
+export function drivePeople(found: readonly PersonResult[]): MotionFrame | undefined {
+    let main: MotionFrame | undefined;
+    people.forEach((person, slot) => {
+        const one = found.find((candidate) => candidate.slot === slot);
+        if (!one) {
+            view.place(slot, null);
+            return;
+        }
+        if (one.fresh) Object.assign(person, tracking(slot));
+        const { capFrame: frame } = one;
+        const { character, retargeter, solver, driver } = person;
+        const motion = solver.solve(frame);
+        if (retargeter) character.apply(retargeter.apply(motion));
+        else if (frame.face && character.hasHead) character.applyHead(new Quaternion().fromArray(frame.face.headRotation));
+        character.applyFace(driver.update(frame.t, frame.face));
+        if (frame.body) view.place(slot, makePlaceFrame(frame.body, frame.t)); // a detector blink keeps the last place
+        if (slot === 0) main = motion;
+    });
+    if (people.length) view.render();
+    return main;
 }
 
 /** A short message under one person's row. */
@@ -138,7 +154,7 @@ export function renderPeople(): void {
             who.textContent = slot === 0 ? 'Person 1 · main' : `Person ${slot + 1}`;
             const select = document.createElement('select');
             select.setAttribute('aria-label', `Person ${slot + 1}'s character`);
-            catalogue.forEach(({ name }, i) => select.append(new Option(name, String(i), false, i === chosen[slot])));
+            catalogue.forEach(({ name }, i) => select.append(new Option(name, String(i), false, i === (chosen[slot] ?? 0))));
             select.addEventListener('change', () => choose(slot, Number(select.value)));
             const upload = document.createElement('label');
             upload.className = 'upload';
@@ -169,92 +185,31 @@ function choose(slot: number, index: number): void {
     chosen[slot] = index;
     const select = peopleList.querySelector<HTMLSelectElement>(`[data-slot="${slot}"] select`);
     if (select) select.value = String(index);
-    const { name, url } = catalogue[index]!;
-    if (slot === 0) void useCharacter(url, name);
-    else void loadExtras();
+    if (slot === 0) characterLabel.textContent = `Loading ${catalogue[index]!.name}`;
+    void loadCharacters();
 }
 
-/** Drives the extra people's characters, and places everyone in the camera view. */
-export function driveCrowd(people: readonly PersonResult[], motion: ReturnType<BodySolver['solve']>, frame: PersonResult['capFrame']): void {
-    const { character } = app;
-    mainLeg = measureLeg(mainLeg, frame.body);
-    view.place(0, frame.body || motion.body.rootPos.some((value) => value !== 0) ? cameraPlace(mainLeg, motion, app.solver, frame.body, character ? (joint) => character.jointDrop(joint) : null) : null);
-    const bySlot = new Map(people.map((found) => [found.slot, found]));
-    extras.forEach((extra, i) => {
-        const slot = i + 1;
-        const found = bySlot.get(slot);
-        if (!found) {
-            extra.person = null;
-            extra.leg = 0;
-            view.place(slot, null);
-            return;
-        }
-        if (!extra.person || found.fresh) {
-            const typical = new BoneLengthEstimator().skeletons();
-            extra.person = {
-                solver: new BodySolver(typical, { imageAspect: aspect() }),
-                retargeter: retargeterOf(extra.character, typical.body),
-                driver: new FaceDriver(),
-            };
-            extra.leg = 0;
-            noteFor(slot, extra.person.retargeter ? '' : 'This model has no humanoid body to drive.');
-        }
-        const { solver: theirs, retargeter: theirRetargeter, driver: theirDriver } = extra.person;
-        const theirMotion = theirs.solve(found.capFrame);
-        if (theirRetargeter) extra.character.apply(theirRetargeter.apply(theirMotion));
-        extra.character.applyFace(theirDriver.update(found.capFrame.t, found.capFrame.face));
-        extra.leg = measureLeg(extra.leg, found.capFrame.body);
-        view.place(slot, cameraPlace(extra.leg, theirMotion, theirs, found.capFrame.body, (joint) => extra.character.jointDrop(joint)));
-    });
-}
-
-export async function useCharacter(url: string, name: string): Promise<void> {
-    app.characterName = name;
-    app.characterUrl = url;
-    characterLabel.textContent = `Loading ${name}`;
-    try {
-        const loaded = await loadCharacter(url);
-        const saved = savedMapping(loaded);
-        if (saved) loaded.remap(saved);
-        app.character = loaded;
-        resetRetargeter();
-        if (!app.retargeter && !app.headOnly) {
-            characterLabel.textContent = `${name} can't be used yet: ${missingJoints().join(', ')} have no bone, and there's no head. Map them under Bone mapping.`;
-            element<HTMLDetailsElement>('mapping').open = true;
-            return;
-        }
-        await loadExtras();
-        await prepareFace();
-    } catch (error) {
-        app.character = null;
-        app.retargeter = null;
-        characterLabel.textContent = `${name} can't be used. ${error instanceof Error ? error.message : String(error)}`;
-    }
-}
-
-/** Offers the robot to everyone, and loads it for person 1. */
+/** Offers the robot to everyone, and loads it. */
 export function startCharacters(): void {
     catalogue.push({ name: 'Robot', url: robotUrl() });
     renderPeople();
-    void useCharacter(robotUrl(), 'Robot');
+    void loadCharacters();
 }
 
-viewMode.addEventListener('change', () => void loadExtras());
+viewMode.addEventListener('change', showCharacters);
 
-// Bone mapping.
+// Bone mapping, for the main character.
 element('mapping-apply').addEventListener('click', () => {
-    const { character } = app;
+    const character = people[0]?.character;
     if (!character) return;
     const mapping = readMapping(mappingRows, character);
     character.remap(mapping);
     saveMapping(character, mapping);
-    resetRetargeter();
-    void prepareFace();
+    refitPeople();
 });
 element('mapping-reset').addEventListener('click', () => {
-    if (!app.character) return;
-    saveMapping(app.character, null);
-    const url = app.characterName === 'Robot' ? robotUrl() : null;
-    mappingNote.textContent = url ? '' : 'Saved mapping forgotten. Load the model again to start from the automatic one.';
-    if (url) choose(0, 0);
+    const main = people[0];
+    if (!main) return;
+    saveMapping(main.character, null);
+    void loadCharacters(0); // again, with the automatic mapping
 });

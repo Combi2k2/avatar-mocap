@@ -1,188 +1,197 @@
-import { BLENDSHAPE_NAMES, type JointName } from '@/schema';
-import { REQUIRED_JOINTS, type RigModel, type FingerMap, type RetargetPose } from '@/retarget';
-import type { FaceModel } from '@/face';
-import { linkMorphs, morphWeight, type MorphLink } from './morphs';
-import { type Box3, Matrix4, Mesh, Object3D, Quaternion, Vector3, type Bone, type SkinnedMesh } from 'three';
-import { mapBones, mapFingers, parseBoneName } from './bones';
-import { guessJoints } from './structure';
+// A loaded model: its bones, matched to our joints, and its face.
+import { mapBones, mapFaceBones, mapFingers } from './bones';
 import { FaceCards } from './cards';
-import { buildFace, headBox } from './face';
+import { linkMorphs, morphWeight, type MorphLink } from './morphs';
+import { guessJoints } from './structure';
+import { REQUIRED_JOINTS, type RetargetPose, type RigModel } from '@/retarget';
+import { BLENDSHAPE_NAMES, type BlendshapeName, type JointName } from '@/schema';
+import { Quaternion, Vector3, type Bone, type Mesh, type Object3D, type SkinnedMesh } from 'three';
 
-const isBone = (object: Object3D): object is Bone => (object as Bone).isBone === true;
-
-function nearestBone(bone: Bone, index: ReadonlyMap<Object3D, number>): number {
-    for (let parent = bone.parent; parent; parent = parent.parent) {
-        const found = index.get(parent);
-        if (found !== undefined) return found;
-    }
-    return -1;
-}
-
-export type Joints = Partial<Record<JointName, number>>;
-
-/** A named expression that moves several morphs at once, as VRM files define them. */
+/** A named face that moves several morphs at once. */
 export interface Expression {
     name: string;
     binds: { mesh: Mesh; index: number; weight: number }[];
 }
 
-const JAW_BONE = /^(jaw|jawroot|lowerjaw|jaw01)$/;
-const EYE_BONE = /^(eye|eyeball|faceeye|facialeye)$/; // the side is read separately
-const JAW_OPEN = (24 * Math.PI) / 180;
-const EYE_YAW = (25 * Math.PI) / 180;
-const EYE_PITCH = (20 * Math.PI) / 180;
-const shape = (name: string) => BLENDSHAPE_NAMES.indexOf(name as never);
+/** Which bone each joint and finger drives. */
+export type BoneMapping = Pick<RigModel, 'joints' | 'fingers'>;
 
-/** A bone mapping to save and restore for one character. */
-export interface BoneMapping {
-    joints: Joints;
-    fingers?: { left?: FingerMap; right?: FingerMap };
-}
+const DEG = Math.PI / 180;
+const JAW_OPEN  = 24 * DEG; // how far face bones turn at a score of 1
+const EYE_YAW   = 25 * DEG;
+const EYE_PITCH = 20 * DEG;
+const X = new Vector3(1, 0, 0);
+const Y = new Vector3(0, 1, 0);
 
-/** Name matches win. The shape guess only fills what names left out, with bones not yet used. */
-export function mergeGuess(byName: Joints, guessed: Joints): { joints: Joints; guessed: JointName[] } {
-    const joints: Joints = { ...byName };
-    const used = new Set(Object.values(byName));
-    const filled: JointName[] = [];
-    for (const [joint, bone] of Object.entries(guessed) as [JointName, number][]) {
-        if (joints[joint] !== undefined || used.has(bone)) continue;
-        joints[joint] = bone;
-        used.add(bone);
-        filled.push(joint);
+const shapeOf = (name: BlendshapeName) => BLENDSHAPE_NAMES.indexOf(name);
+
+/** Some rigs hang face and hair bones beside the head; those above it turn with it. */
+function attachBesideHead(model: Object3D): void {
+    const bones: Bone[] = [];
+    model.traverse((object) => (object as Bone).isBone && bones.push(object as Bone));
+    const head = bones[mapBones(bones.map(({ name }) => name)).head ?? -1];
+    if (!head) return;
+    const y = (object: Object3D) => object.getWorldPosition(new Vector3()).y;
+    for (const bone of [...head.parent!.children]) {
+        if (bone !== head && (bone as Bone).isBone && y(bone) > y(head)) head.attach(bone);
     }
-    return { joints, guessed: filled };
 }
 
-/** A loaded model and the bones that drive it. */
 export class Character {
-    private currentRig: RigModel;
-    /** Joints found from the skeleton's shape rather than bone names. */
-    guessed: JointName[] = [];
-    /** True once the user has set the mapping by hand. */
-    manual = false;
-    private readonly bones: Bone[] = [];
-    /** Any fixed turn between a bone's parent object and the bone above it, such as an armature. */
-    private readonly bridges: Quaternion[];
-    private readonly headRest: Matrix4 | null;
-    private readonly rest: { quaternion: Quaternion; position: Vector3 }[];
-    private morphMeshes: Mesh[] = [];
-    private faceLinks: MorphLink[] = [];
-    private expressions: { expression: Expression; link: MorphLink }[] = [];
+    readonly bones: Bone[] = [];        // in rig order
+    rig: RigModel;
+    guessed: JointName[] = [];          // joints found by shape, not name
+    manual = false;                     // the user set the mapping
+    facing = new Quaternion();          // model space to ours, from the retargeter
+
+    private readonly bridges: Quaternion[]; // from the bone above's frame to the parent object's
+    private readonly restLocal: Quaternion[];
+    private readonly restModel: Quaternion[];
+
+    private readonly faceBones: ReturnType<typeof mapFaceBones>;
+    private readonly links: { link: MorphLink; binds: Expression['binds'] }[];   // morphs and expressions, each moved by its mood
     private readonly cards: FaceCards;
-    private props: Object3D[] = [];
-    /** Each bone's rest rotation in model space, to turn face bones about the model's own axes. */
-    private readonly restWorld: Quaternion[];
-    private readonly faceBones: { jaw?: number; leftEye?: number; rightEye?: number } = {};
-    /** Model space to canonical space, from the retargeter. It turns the jaw and eyes the right way. */
-    facing = new Quaternion();
-    /** True once this model's face morphs came from a taught face, not from its file. */
-    generatedFace = false;
+    private readonly turnsJaw: boolean;                                         // no morph opens the mouth
+    private readonly turnsEyes: boolean;                                        // nor turns the eyes
+    private props: Object3D[] = [];     // hidden meshes
 
-    constructor(readonly model: Object3D) {
+    constructor(readonly model: Object3D, expressions: readonly Expression[] = []) {
         model.updateWorldMatrix(true, true);
+        attachBesideHead(model);
+        const morphMeshes: Mesh[] = [];
         model.traverse((object) => {
-            if (isBone(object)) this.bones.push(object);
+            if ((object as Bone).isBone) this.bones.push(object as Bone);
+            if ((object as Mesh).isMesh && (object as Mesh).morphTargetDictionary) morphMeshes.push(object as Mesh);
         });
 
-        const toModel = new Matrix4().copy(model.matrixWorld).invert();
-        const pose = (object: Object3D) => {
-            const position = new Vector3();
-            const rotation = new Quaternion();
-            new Matrix4().multiplyMatrices(toModel, object.matrixWorld).decompose(position, rotation, new Vector3());
-            return { position, rotation };
+        // Rest pose, in model space.
+        const toModel = model.matrixWorld.clone().invert();
+        const restOf = (object: Object3D) => {
+            const pos = new Vector3();
+            const rot = new Quaternion();
+            toModel.clone().multiply(object.matrixWorld).decompose(pos, rot, new Vector3());
+            return { pos, rot };
         };
+        const rests = this.bones.map(restOf);
+        this.restModel = rests.map(({ rot }) => rot);
+        this.restLocal = this.bones.map(({ quaternion }) => quaternion.clone());
 
+        // Rig.
         const index = new Map<Object3D, number>(this.bones.map((bone, i) => [bone, i]));
-        const parents = this.bones.map((bone) => nearestBone(bone, index));
-        const poses = this.bones.map(pose);
-        this.bridges = this.bones.map((bone, i) => {
-            const above = parents[i]! < 0 ? new Quaternion() : poses[parents[i]!]!.rotation.clone();
-            return above.invert().multiply(pose(bone.parent ?? model).rotation);
+        const parents = this.bones.map((bone) => {
+            let above = bone.parent;
+            while (above && !index.has(above)) above = above.parent;
+            return above ? index.get(above)! : -1;
         });
-
-        const names = this.bones.map(({ name }) => name);
+        this.bridges = this.bones.map((bone, i) =>
+            restOf(bone.parent ?? model).rot.invert().multiply(this.restModel[parents[i]!] ?? new Quaternion()));
         const bones = this.bones.map(({ name }, i) => ({
             name,
             parent: parents[i]!,
-            position: poses[i]!.position.toArray(),
-            rotation: poses[i]!.rotation.toArray(),
+            position: rests[i]!.pos.toArray(),
+            rotation: rests[i]!.rot.toArray(),
         }));
-        let joints = mapBones(names);
+        const names = this.boneNames;
+        const joints = mapBones(names);
         if (REQUIRED_JOINTS.some((joint) => joints[joint] === undefined)) {
-            const merged = mergeGuess(joints, guessJoints(bones));
-            joints = merged.joints;
-            this.guessed = merged.guessed;
+            const used = new Set(Object.values(joints));
+            for (const [joint, bone] of Object.entries(guessJoints(bones)) as [JointName, number][]) {
+                if (joints[joint] !== undefined || used.has(bone)) continue;
+                joints[joint] = bone;
+                used.add(bone);
+                this.guessed.push(joint);
+            }
         }
-        const fingers = mapFingers(names);
-        this.currentRig = { bones, joints, fingers };
-        this.rest = this.bones.map(({ quaternion, position }) => ({ quaternion: quaternion.clone(), position: position.clone() }));
-        const head = this.rig.joints.head;
-        this.headRest = head === undefined ? null : toModel.clone().multiply(this.bones[head]!.matrixWorld);
-        this.restWorld = this.bones.map((bone) => {
-            const world = new Matrix4().copy(toModel).multiply(bone.matrixWorld);
-            return new Quaternion().setFromRotationMatrix(new Matrix4().extractRotation(world));
+        this.rig = { bones, joints, fingers: mapFingers(names) };
+
+        // Face: morphs named for a mood, and expressions, which move several morphs.
+        const morphs = linkMorphs([...new Set(morphMeshes.flatMap((mesh) => Object.keys(mesh.morphTargetDictionary!)))]).map((link) => ({
+            link,
+            binds: morphMeshes.flatMap((mesh) => {
+                const index = mesh.morphTargetDictionary![link.morph];
+                return index === undefined ? [] : [{ mesh, index, weight: 1 }];
+            }),
+        }));
+        const named = expressions.flatMap(({ name, binds }) => {
+            const [link] = linkMorphs([name]);
+            const valid = binds.filter(({ mesh, index }) => index < (mesh.morphTargetInfluences?.length ?? 0));
+            return link && valid.length ? [{ link, binds: valid }] : [];
         });
-        this.bones.forEach((bone, i) => {
-            const { side, word } = parseBoneName(bone.name);
-            if (this.faceBones.jaw === undefined && JAW_BONE.test(word)) this.faceBones.jaw = i;
-            if (side && EYE_BONE.test(word)) this.faceBones[`${side}Eye`] ??= i;
-        });
+        this.links = [...morphs, ...named];
         this.cards = new FaceCards(model);
-        this.findMorphs();
+        this.faceBones = mapFaceBones(names);
+        const moved = (name: BlendshapeName) => this.links.some(({ link }) => link.recipe.some(([shape]) => shape === shapeOf(name)));
+        this.turnsJaw = !moved('jawOpen');
+        this.turnsEyes = !moved('eyeLookOutLeft') && !this.cards.paintsEyes;
         this.hideProps();
     }
 
-    get rig(): RigModel {
-        return this.currentRig;
-    }
+    // ---- What it is
 
-    /** The model's bones, in rig order. */
-    get boneObjects(): readonly Bone[] {
-        return this.bones;
-    }
-
-    /** Every mesh with morph targets, generated face included. */
-    get morphObjects(): readonly Mesh[] {
-        return this.morphMeshes;
-    }
-
-    /** Bone names in rig order, for a mapping screen. */
     get boneNames(): string[] {
         return this.bones.map(({ name }) => name);
     }
 
-    /** Identifies this skeleton, so a saved mapping is only reused on the same one. */
+    get hasHead(): boolean {
+        return this.rig.joints.head !== undefined;
+    }
+
+    get eyes(): { left: Bone | undefined; right: Bone | undefined } {
+        const { leftEye, rightEye } = this.faceBones;
+        return { left: this.bones[leftEye ?? -1], right: this.bones[rightEye ?? -1] };
+    }
+
+    /** Identifies the skeleton, for saving its mapping. */
     get skeletonKey(): string {
         let hash = 5381;
         for (const char of this.boneNames.join('|')) hash = ((hash * 33) ^ char.charCodeAt(0)) >>> 0;
         return `${this.bones.length}-${hash.toString(36)}`;
     }
 
-    get mapping(): BoneMapping {
-        return { joints: { ...this.rig.joints }, ...(this.rig.fingers && { fingers: this.rig.fingers }) };
+    get summary(): string {
+        const { joints, fingers } = this.rig;
+        const matched = Object.keys(joints).length;
+        const how = this.manual ? ' (set by hand)' : this.guessed.length ? ` (${this.guessed.length} guessed from shape)` : '';
+        const digits = Object.keys({ ...fingers?.left }).length + Object.keys({ ...fingers?.right }).length;
+        const morphs = this.links.length;
+        const { moods } = this.cards;
+        const faceBones = Object.keys(this.faceBones);
+        const face = [
+            (morphs || !moods) && `${morphs} face morphs`,
+            moods && `${moods} painted moods`,
+            faceBones.length && `${faceBones.join('/')} bones`,
+        ];
+        return [
+            `${this.bones.length} bones`,
+            `${matched} of 24 joints matched${how}`,
+            digits ? `${digits} finger bones` : 'no fingers',
+            face.filter(Boolean).join(' + '),
+            this.props.length && `${this.props.length} props hidden`,
+        ].filter(Boolean).join(', ');
     }
 
-    /** Replaces the bone mapping, for example from the mapping screen or a saved one. */
-    remap(mapping: BoneMapping): void {
-        const valid = (bone: unknown): bone is number => Number.isInteger(bone) && (bone as number) >= 0 && (bone as number) < this.bones.length;
-        const joints = Object.fromEntries(Object.entries(mapping.joints).filter(([, bone]) => valid(bone))) as Joints;
-        const fingers = mapping.fingers ?? this.rig.fingers;
-        this.currentRig = { bones: this.rig.bones, joints, ...(fingers && { fingers }) };
+    // ---- Setting it up
+
+    /** Replaces the bone mapping. */
+    remap({ joints, fingers = this.rig.fingers }: BoneMapping): void {
+        const valid = Object.entries(joints).filter(([, bone]) => this.bones[bone]);
+        this.rig = { bones: this.rig.bones, joints: Object.fromEntries(valid), ...(fingers && { fingers }) };
         this.guessed = [];
         this.manual = true;
         this.hideProps();
     }
 
-    /** Hides meshes rigged mostly to bones outside the body's skeleton, such as weapons and pets. */
+    /** Hides meshes that mostly follow bones outside the body: weapons, pets. */
     private hideProps(): void {
-        this.props.forEach((prop) => (prop.visible = true));
+        for (const prop of this.props) prop.visible = true;
         this.props = [];
+
+        // The body is everything below the lowest object above every joint.
         const joints = Object.values(this.rig.joints).map((bone) => this.bones[bone]!);
         if (joints.length < 2) return;
-        // The body's root: the lowest bone above every matched joint.
-        const contains = (above: Object3D, bone: Object3D | null): boolean => !!bone && (bone === above || contains(above, bone.parent));
+        const isUnder = (object: Object3D | null, root: Object3D): boolean => !!object && (object === root || isUnder(object.parent, root));
         let root: Object3D | null = joints[0]!;
-        while (root && !joints.every((bone) => contains(root!, bone))) root = root.parent;
+        while (root && !joints.every((joint) => isUnder(joint, root!))) root = root.parent;
         if (!root) return;
         const body = new Set<Object3D>();
         root.traverse((object) => body.add(object));
@@ -190,201 +199,29 @@ export class Character {
         this.model.traverse((object) => {
             const mesh = object as SkinnedMesh;
             if (!mesh.isSkinnedMesh) return;
-            const { geometry, skeleton } = mesh;
-            const indices = geometry.getAttribute('skinIndex');
-            const weights = geometry.getAttribute('skinWeight');
-            // Meshes can share one vertex buffer, so only count the vertices this one draws.
-            const used = geometry.index ? new Set(geometry.index.array) : Array.from({ length: indices.count }, (_, i) => i);
-            let inside = 0, total = 0;
-            for (const vertex of used) {
+            const { index, attributes: { skinIndex, skinWeight } } = mesh.geometry;
+            const vertices = index ? new Set(index.array) : Array.from({ length: skinIndex!.count }).keys(); // meshes may share vertices
+            let inside = 0;
+            let total = 0;
+            for (const vertex of vertices) {
                 for (let i = 0; i < 4; i++) {
-                    const weight = weights.getComponent(vertex, i);
+                    const weight = skinWeight!.getComponent(vertex, i);
                     total += weight;
-                    if (body.has(skeleton.bones[indices.getComponent(vertex, i)]!)) inside += weight;
+                    if (body.has(mesh.skeleton.bones[skinIndex!.getComponent(vertex, i)]!)) inside += weight;
                 }
             }
-            if (total > 0 && inside < total / 2) {
+            if (inside < total / 2) {
                 mesh.visible = false;
                 this.props.push(mesh);
             }
         });
     }
 
-    private findMorphs(): void {
-        this.morphMeshes = [];
-        const names = new Set<string>();
-        this.model.traverse((object) => {
-            const mesh = object as Mesh;
-            if (!mesh.isMesh || !mesh.morphTargetDictionary) return;
-            this.morphMeshes.push(mesh);
-            Object.keys(mesh.morphTargetDictionary).forEach((name) => names.add(name));
-        });
-        this.faceLinks = linkMorphs([...names]);
-    }
+    // ---- Moving it
 
-    /** How many of the model's morphs, expressions and painted moods we can drive. */
-    get faceMorphs(): number {
-        return this.faceLinks.length + this.expressions.length + this.cards.moods;
-    }
-
-    /** Face bones found, used where morphs don't cover the jaw or eyes. */
-    get faceBoneNames(): string[] {
-        return Object.entries(this.faceBones).map(([part, bone]) => `${part}: ${this.bones[bone!]!.name}`);
-    }
-
-    /** Adds expressions, such as a VRM's, to drive alongside plain morphs. */
-    setExpressions(expressions: Expression[]): void {
-        this.expressions = [];
-        for (const expression of expressions) {
-            const [link] = linkMorphs([expression.name]);
-            if (link && expression.binds.length) this.expressions.push({ expression, link });
-        }
-    }
-
-    /** True if any morph or expression we drive uses this blendshape. */
-    private drives(blendshape: number): boolean {
-        const uses = ({ recipe }: MorphLink) => recipe.some(([s]) => s === blendshape);
-        return this.faceLinks.some(uses) || this.expressions.some(({ link }) => uses(link));
-    }
-
-    /** Turns a bone by a rotation given in canonical space, on top of its rest pose. */
-    private turnBone(bone: number, canonical: Quaternion): void {
-        const model = this.facing.clone().invert().multiply(canonical).multiply(this.facing);
-        const W = this.restWorld[bone]!;
-        const local = W.clone().invert().multiply(model).multiply(W);
-        this.bones[bone]!.quaternion.copy(this.rest[bone]!.quaternion).multiply(local);
-    }
-
-    /**
-     * How far a joint hangs below the hips in the current pose, in model units and in the frame the
-     * character faces (negative when it is above them), or null if the model has no such bone.
-     */
-    jointDrop(joint: JointName): number | null {
-        const { pelvis, [joint]: bone } = this.rig.joints;
-        if (pelvis === undefined || bone === undefined) return null;
-        this.model.updateWorldMatrix(true, true);
-        const toHolder = new Matrix4().copy(this.model.parent?.matrixWorld ?? new Matrix4()).invert();
-        const up = (index: number) => this.bones[index]!.getWorldPosition(new Vector3()).applyMatrix4(toHolder).applyQuaternion(this.facing).y;
-        return up(pelvis) - up(bone);
-    }
-
-    /** True when there's a head to turn, even if the body can't be driven. */
-    get hasHead(): boolean {
-        return this.rig.joints.head !== undefined;
-    }
-
-    /** For a head-only model: turns the head to a canonical world rotation. */
-    applyHead(rotation: Quaternion): void {
-        const head = this.rig.joints.head;
-        if (head === undefined) return;
-        this.turnBone(head, rotation);
-        this.model.updateWorldMatrix(true, true);
-    }
-
-    private faceFromHead(facing: Quaternion): Matrix4 | null {
-        return this.headRest && new Matrix4().makeRotationFromQuaternion(facing).multiply(this.headRest);
-    }
-
-    /** Puts every bone back as it was loaded, ready to photograph the face. */
-    restPose(): void {
-        this.bones.forEach((bone, i) => {
-            bone.quaternion.copy(this.rest[i]!.quaternion);
-            bone.position.copy(this.rest[i]!.position);
-        });
-        this.model.updateWorldMatrix(true, true);
-    }
-
-    /** The head's box in face space, or null if nothing follows the head. */
-    headBox(facing: Quaternion): Box3 | null {
-        const head = this.rig.joints.head;
-        const faceFromHead = this.faceFromHead(facing);
-        return head === undefined || !faceFromHead ? null : headBox(this.model, this.bones[head]!, faceFromHead);
-    }
-
-    /** Makes morphs from a taught face. Returns false if nothing follows the head. */
-    buildFace(model: FaceModel, facing: Quaternion, found?: ArrayLike<number>): boolean {
-        const head = this.rig.joints.head;
-        const faceFromHead = this.faceFromHead(facing);
-        if (head === undefined || !faceFromHead) return false;
-        if (!buildFace(this.model, this.bones[head]!, faceFromHead, model, found)) return false;
-        this.generatedFace = true;
-        this.findMorphs();
-        return true;
-    }
-
-    /** Sets the face from 52 blendshape scores: morphs, painted cards, then jaw and eye bones. Call after `apply`. */
-    applyFace(scores: ArrayLike<number>): void {
-        for (const link of this.faceLinks) {
-            const weight = morphWeight(link, scores);
-            for (const mesh of this.morphMeshes) {
-                const target = mesh.morphTargetDictionary![link.morph];
-                if (target !== undefined) mesh.morphTargetInfluences![target] = weight;
-            }
-        }
-        if (this.expressions.length) {
-            const reset = new Set<string>();
-            for (const { expression, link } of this.expressions) {
-                const weight = morphWeight(link, scores);
-                for (const { mesh, index, weight: bind } of expression.binds) {
-                    const influences = mesh.morphTargetInfluences;
-                    if (!influences || index >= influences.length) continue;
-                    const key = `${mesh.uuid}:${index}`;
-                    if (!reset.has(key)) {
-                        influences[index] = 0;
-                        reset.add(key);
-                    }
-                    influences[index] = Math.min(1, influences[index]! + weight * bind);
-                }
-            }
-        }
-        this.cards.apply(scores);
-        this.applyFaceBones(scores);
-    }
-
-    private applyFaceBones(scores: ArrayLike<number>): void {
-        const { jaw, leftEye, rightEye } = this.faceBones;
-        const at = (name: string) => scores[shape(name)] ?? 0;
-        if (jaw !== undefined && !this.drives(shape('jawOpen'))) {
-            this.turnBone(jaw, new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), at('jawOpen') * JAW_OPEN));
-        }
-        const eyes = [[leftEye, 'Left', 1], [rightEye, 'Right', -1]] as const;
-        if (eyes.some(([bone]) => bone !== undefined) && !this.drives(shape('eyeLookOutLeft'))) {
-            for (const [bone, side, outward] of eyes) {
-                if (bone === undefined) continue;
-                // +X is the character's left, so looking left turns about +Y.
-                const out = at(`eyeLookOut${side}`) - at(`eyeLookIn${side}`);
-                const up = at(`eyeLookUp${side}`) - at(`eyeLookDown${side}`);
-                const yaw = new Quaternion().setFromAxisAngle(new Vector3(0, 1, 0), out * outward * EYE_YAW);
-                const pitch = new Quaternion().setFromAxisAngle(new Vector3(1, 0, 0), -up * EYE_PITCH);
-                this.turnBone(bone, yaw.multiply(pitch));
-            }
-        }
-        this.model.updateWorldMatrix(true, true);
-    }
-
-    /** How many finger bones are mapped, over both hands. */
-    get fingerBones(): number {
-        const { fingers } = this.rig;
-        return Object.keys(fingers?.left ?? {}).length + Object.keys(fingers?.right ?? {}).length;
-    }
-
-    get summary(): string {
-        const mapped = Object.keys(this.rig.joints).length;
-        const how = this.manual ? ' (set by hand)' : this.guessed.length ? ` (${this.guessed.length} guessed from shape)` : '';
-        const bones = Object.keys(this.faceBones);
-        const morphs = this.faceMorphs - this.cards.moods;
-        const painted = this.cards.moods ? `${morphs ? `${morphs} face morphs + ` : ''}${this.cards.moods} painted moods` : `${morphs} face morphs`;
-        const face = (this.generatedFace ? 'generated face' : painted) + (bones.length ? ` + ${bones.join('/')} bones` : '');
-        const fingers = this.fingerBones ? `, ${this.fingerBones} finger bones` : ', no fingers';
-        const props = this.props.length ? `, ${this.props.length} props hidden` : '';
-        return `${this.bones.length} bones, ${mapped} of 24 joints matched${how}${fingers}, ${face}${props}`;
-    }
-
+    /** Poses the body. */
     apply({ rotations, positions }: RetargetPose): void {
-        this.bones.forEach((bone, i) => {
-            const local = new Quaternion().fromArray(rotations, i * 4);
-            bone.quaternion.copy(this.bridges[i]!.clone().invert().multiply(local));
-        });
+        this.bones.forEach((bone, i) => bone.quaternion.fromArray(rotations, i * 4).premultiply(this.bridges[i]!));
         this.model.updateWorldMatrix(true, false);
         for (const [i, position] of positions) {
             const bone = this.bones[i]!;
@@ -392,5 +229,58 @@ export class Character {
             parent.updateWorldMatrix(true, false);
             bone.position.copy(parent.worldToLocal(this.model.localToWorld(position.clone())));
         }
+    }
+
+    /** Turns only the head, for a model whose body can't be driven. */
+    applyHead(rotation: Quaternion): void {
+        const { head } = this.rig.joints;
+        if (head === undefined) return;
+        this.turnBone(head, rotation);
+        this.model.updateWorldMatrix(true, true);
+    }
+
+    /** Sets the face from blendshape scores. Call after `apply`. */
+    applyFace(scores: ArrayLike<number>): void {
+        // Moods add up where they share a morph.
+        for (const { binds } of this.links) {
+            for (const { mesh, index } of binds) mesh.morphTargetInfluences![index] = 0;
+        }
+        for (const { link, binds } of this.links) {
+            const strength = morphWeight(link, scores);
+            for (const { mesh, index, weight } of binds) {
+                const influences = mesh.morphTargetInfluences!;
+                influences[index] = Math.min(1, influences[index]! + strength * weight);
+            }
+        }
+
+        this.cards.apply(scores);
+        this.applyFaceBones(scores);
+    }
+
+    /** Jaw and eye bones, where no morph does their job. */
+    private applyFaceBones(scores: ArrayLike<number>): void {
+        const { jaw, leftEye, rightEye } = this.faceBones;
+        const score = (name: BlendshapeName) => scores[shapeOf(name)] ?? 0;
+        if (jaw !== undefined && this.turnsJaw) {
+            this.turnBone(jaw, new Quaternion().setFromAxisAngle(X, score('jawOpen') * JAW_OPEN));
+        }
+        if (this.turnsEyes) {
+            for (const [bone, side, sign] of [[leftEye, 'Left', 1], [rightEye, 'Right', -1]] as const) {
+                if (bone === undefined) continue;
+                const out = score(`eyeLookOut${side}`) - score(`eyeLookIn${side}`);
+                const up  = score(`eyeLookUp${side}`) - score(`eyeLookDown${side}`);
+                const yaw   = new Quaternion().setFromAxisAngle(Y, sign * out * EYE_YAW);
+                const pitch = new Quaternion().setFromAxisAngle(X, -up * EYE_PITCH);
+                this.turnBone(bone, yaw.multiply(pitch));
+            }
+        }
+        this.model.updateWorldMatrix(true, true);
+    }
+
+    /** Turns a bone from its rest pose by a rotation in our space. */
+    private turnBone(bone: number, turn: Quaternion): void {
+        const toOurs = this.facing.clone().multiply(this.restModel[bone]!);
+        const local = toOurs.clone().invert().multiply(turn).multiply(toOurs);
+        this.bones[bone]!.quaternion.copy(this.restLocal[bone]!).multiply(local);
     }
 }

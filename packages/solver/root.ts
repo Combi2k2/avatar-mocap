@@ -1,4 +1,8 @@
-import { L_HIP, L_SHOULDER, R_HIP, R_SHOULDER, type CaptureBody } from '@/schema';
+import {
+    L_HIP, L_SHOULDER,
+    R_HIP, R_SHOULDER,
+    type CaptureBody
+} from '@/schema';
 import { Vector3 } from 'three';
 
 
@@ -23,7 +27,7 @@ const MAX_SPEED = 3;
 const easing = (dt: number, seconds: number) => 1 - Math.exp(-dt / seconds);
 
 /** Metres per picture height: bone lengths in the world over in the picture, or the points' spread in a close-up. */
-export function measureImageScale(body: CaptureBody, aspect: number): number {
+function measureImageScale(body: CaptureBody, aspect: number): number {
     const seen = (i: number) => {
         const x = body.landmarks.pos2d[i * 2]!;
         const y = body.landmarks.pos2d[i * 2 + 1]!;
@@ -87,12 +91,7 @@ function measureSpread(body: CaptureBody, aspect: number): number {
  */
 export class RootEstimator {
     readonly position = new Vector3();
-    /** Metres per picture height where the person stands, or 0 before the first measurement. */
-    get metresPerImage(): number {
-        return this.scale;
-    }
-
-    private scale = 0;
+    private scale = 0; // metres per picture height, 0 before the first measurement
     private lastT = -Infinity;
     private placedAt = -Infinity;
 

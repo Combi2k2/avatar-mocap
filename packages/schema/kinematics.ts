@@ -2,7 +2,7 @@ import { add, multiply, quatAt, rotate, vecAt, type Transform } from './math';
 import type { Skeleton } from './types';
 
 /** World position (joints x 3) and rotation (joints x 4) of every joint of one skeleton. */
-export interface WorldPose {
+interface WorldPose {
     positions: Float64Array;
     rotations: Float64Array;
 }

@@ -28,7 +28,7 @@ export interface Skeletons {
 
 // ---- poses, one per frame ----
 
-export interface BodyFrame {
+interface BodyFrame {
     rootPos: Float32Array;      // 3, pelvis in world space
     localRots: Float32Array;    // 24 x 4, relative to parent, joint 0 is the root rotation
     srcs: JointState[];         // 24

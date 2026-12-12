@@ -13,33 +13,21 @@ import {
 const SEED_HEIGHT = 1.7;
 const SEED_LENGTHS: Record<JointName, number> = {
     pelvis: 0,
-    left_hip: 0.1,
-    right_hip: 0.1,
-    spine1: 0.13,
-    left_knee: 0.42,
-    right_knee: 0.42,
-    spine2: 0.13,
-    left_ankle: 0.41,
-    right_ankle: 0.41,
-    spine3: 0.13,
-    left_foot: 0.15,
-    right_foot: 0.15,
-    neck: 0.15,
-    left_collar: 0.16,
-    right_collar: 0.16,
-    head: 0.13,
-    left_shoulder: 0.11,
-    right_shoulder: 0.11,
-    left_elbow: 0.29,
-    right_elbow: 0.29,
-    left_wrist: 0.25,
-    right_wrist: 0.25,
-    left_hand: 0.09,
-    right_hand: 0.09,
+    spine1: 0.13,        spine2: 0.13, spine3: 0.13,
+    neck: 0.15,          head: 0.13,
+    left_hip: 0.1,       right_hip: 0.1,
+    left_knee: 0.42,     right_knee: 0.42,
+    left_ankle: 0.41,    right_ankle: 0.41,
+    left_foot: 0.15,     right_foot: 0.15,
+    left_collar: 0.16,   right_collar: 0.16,
+    left_shoulder: 0.11, right_shoulder: 0.11,
+    left_elbow: 0.29,    right_elbow: 0.29,
+    left_wrist: 0.25,    right_wrist: 0.25,
+    left_hand: 0.09,     right_hand: 0.09,
 };
 
-const MIN_SAMPLES = 15;
-const MAX_SAMPLES = 300;
+const MIN_SAMPLES = 15;     // a bone counts as measured from this many samples
+const MAX_SAMPLES = 300;    // only the latest are kept
 
 function median(values: readonly number[]): number {
     const sorted = [...values].sort((a, b) => a - b);
@@ -72,13 +60,7 @@ export class BoneLengthEstimator {
             const a = joint * 3;
             const b = parent * 3;
             const bone = this.samples[joint]!;
-            bone.push(
-                Math.hypot(
-                    pos3d[a]! - pos3d[b]!,
-                    pos3d[a + 1]! - pos3d[b + 1]!,
-                    pos3d[a + 2]! - pos3d[b + 2]!,
-                ),
-            );
+            bone.push(Math.hypot(pos3d[a]! - pos3d[b]!, pos3d[a + 1]! - pos3d[b + 1]!, pos3d[a + 2]! - pos3d[b + 2]!));
             if (bone.length > MAX_SAMPLES) bone.shift();
         }
     }

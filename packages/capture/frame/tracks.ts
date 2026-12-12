@@ -36,7 +36,7 @@ export function wristInView(poseImage: ArrayLike<number> | undefined): boolean {
 
 // ---- landmark tracks ----
 
-export interface TrackingOptions<Out> {
+interface TrackingOptions<Out> {
     count: number;                          // landmarks
     gate: VelocityGateOptions;
     smoothing: SmoothingOptions;
@@ -91,7 +91,7 @@ export const HAND_TRACKING: TrackingOptions<CaptureHand> = {
  * MediaPipe world axes (+X image right, +Y down, +Z away) to ours: flip Y and Z.
  * Never mirror frames sent to tracking, or left and right swap.
  */
-export function toWorldFrame(mediaPipeWorld: ArrayLike<number>): Float32Array {
+function toWorldFrame(mediaPipeWorld: ArrayLike<number>): Float32Array {
     const world = new Float32Array(mediaPipeWorld.length);
     for (let i = 0; i < world.length; i += 3) {
         world[i] = mediaPipeWorld[i]!;
@@ -111,15 +111,17 @@ export function isLandmarkObserved(x: number, y: number, visibility: number): bo
     return visibility >= OBSERVED_MIN_VISIBILITY && x >= low && x <= high && y >= low && y <= high;
 }
 
-/** One set of landmarks frame to frame: axes flipped, jumps held back, jitter smoothed, then built into Out. */
+/** One set of landmarks frame to frame: axes flipped, jumps held back, jitter smoothed (world and image), then built into Out. */
 export class LandmarkTracker<Out> {
     private readonly gate: VelocityGate;
     private readonly filter: PositionFilter;
+    private readonly imageFilter: PositionFilter;
     private lastTime = -Infinity;
 
     constructor(private readonly options: TrackingOptions<Out>) {
         this.gate = new VelocityGate(options.count, options.gate);
         this.filter = new PositionFilter(options.count * 3, options.smoothing);
+        this.imageFilter = new PositionFilter(options.count * 2, options.smoothing);
     }
 
     /** `image` has x and y first in every `stride` numbers; `conf` is one per point. */
@@ -133,6 +135,7 @@ export class LandmarkTracker<Out> {
         if (t - this.lastTime > this.options.maxGap) {
             this.gate.reset();
             this.filter.reset();
+            this.imageFilter.reset();
         }
         this.lastTime = t;
 
@@ -142,12 +145,11 @@ export class LandmarkTracker<Out> {
 
         const { count, build } = this.options;
         const pos2d = new Float32Array(count * 2);
+        for (let i = 0; i < count; i++) pos2d.set([image[i * stride]!, image[i * stride + 1]!], i * 2);
+        this.imageFilter.apply(t, pos2d);
         const observed = new Uint8Array(count);
         for (let i = 0; i < count; i++) {
-            const x = image[i * stride]!;
-            const y = image[i * stride + 1]!;
-            pos2d.set([x, y], i * 2);
-            observed[i] = !held[i] && isLandmarkObserved(x, y, conf[i]!) ? 1 : 0;
+            observed[i] = !held[i] && isLandmarkObserved(pos2d[i * 2]!, pos2d[i * 2 + 1]!, conf[i]!) ? 1 : 0;
         }
         return build({ pos3d, pos2d, conf, observed });
     }

@@ -1,94 +1,76 @@
-// Every body MediaPipe finds in a frame: from the whole picture, or one crop per person.
-// Crops find dancers the whole picture loses in backlight or merges into one body.
+// Bodies in a frame, from the whole picture or one crop per person.
+// Crops catch dancers lost in backlight or merged into one body.
 import type { PoseLandmarkerResult } from '@mediapipe/tasks-vision';
-import { LOOK_FOR, slotsOf, type ModelSet } from './models';
 import type { Candidate, TrackingConfig } from './protocol';
+import { detectCount, type ModelSet } from './models';
 
 type Point = { x: number; y: number; z: number; visibility?: number };
 type Frame = VideoFrame | ImageBitmap;
 
+/** Person box in 0-1 image units, with the detector's score. */
+interface Crop {
+    x: number; y: number;
+    w: number; h: number;
+    score: number
+}
+
+const CROP_MARGIN   = 0.12;     // grows each box by this share
+const CROP_SIZE     = 512;      // crop's longer side, px; above the model's input
+const MIN_PERSON    = 0.05;     // skip boxes shorter than this share of the height
+const MIN_CROP_SIDE = 64;       // skip thinner crops: the model divides by zero on slivers
+
 export const xyz = (points: readonly Point[]) => points.flatMap((p) => [p.x, p.y, p.z]);
 
-/** Per person, for a log: enough to include bystanders. */
-const LOG_LOOK_FOR = 5;
-/** Margin round a person's box, as a share of it. */
-const GROW = 0.12;
-/** A crop's longer side, px: above the model's input size. */
-const CROP_SIZE = 512;
-/** Thinner crops are edge slivers; the model divides by zero on some. */
-const MIN_CROP_SIDE = 64;
-
-/** A rectangle in 0-1 image units, with the detector's score. */
-interface Crop {
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    score: number;
-}
-
-/** Each body in a pose result, in whole-picture coordinates. */
-function bodiesOf(result: PoseLandmarkerResult, crop?: Crop): Candidate[] {
-    return result.landmarks.flatMap((points, i) => {
-        const world = result.worldLandmarks[i];
-        if (!world) return [];
-        const { x, y, w, h } = crop ?? { x: 0, y: 0, w: 1, h: 1 };
-        // z is scaled like x.
-        const image = points.flatMap((p) => [x + p.x * w, y + p.y * h, p.z * w, p.visibility ?? 0]);
-        return [{ image, world: xyz(world), ...(crop && { boxes: [x, y, w, h], score: crop.score }) }];
-    });
-}
-
-/** Every body the pose model finds in the whole picture. */
-export function wholeFrame(models: ModelSet, frame: Frame, timestamp: number): Candidate[] {
-    const result = models.pose?.detectForVideo(frame, timestamp);
-    return result ? bodiesOf(result) : [];
-}
-
-/**
- * Each person from their own crop. If the detector finds nobody, one body from the whole picture,
- * with the image-mode model: the video-mode one divides by zero when called only now and then.
- */
-export function posePeople(models: ModelSet, frame: Frame, config: TrackingConfig): Candidate[] {
-    try {
-        const most = Math.max(config.logCandidates ? LOG_LOOK_FOR : LOOK_FOR, slotsOf(config));
-        const crops = models.persons ? personCrops(models, frame, most) : [];
-        if (crops.length > 0) return crops.flatMap((crop) => poseCrop(models, frame, crop));
-        const result = models.onePose?.detect(frame);
-        return result ? bodiesOf(result) : [];
-    } catch {
-        return []; // costs this frame, not the run
-    }
-}
-
-/** The biggest `most` people, boxes grown by GROW and clipped to the picture. */
-function personCrops(models: ModelSet, frame: Frame, most: number): Crop[] {
-    const [width, height] = size(frame);
-    return models.persons!.detect(frame).detections
-        .flatMap(({ boundingBox: box, categories }) => (box && box.height >= 0.05 * height && box.width > 0 ? [{ ...box, score: categories[0]?.score ?? 0 }] : []))
-        .sort((a, b) => b.width * b.height - a.width * a.height)
-        .slice(0, most)
-        .map((box) => {
-            const l = Math.max(0, box.originX - box.width * GROW);
-            const t = Math.max(0, box.originY - box.height * GROW);
-            const r = Math.min(width, box.originX + box.width * (1 + GROW));
-            const b = Math.min(height, box.originY + box.height * (1 + GROW));
-            return { x: l / width, y: t / height, w: (r - l) / width, h: (b - t) / height, score: box.score };
+/** Every body in the frame. With `crop`, finds people first and poses each box alone. */
+export function pose(models: ModelSet, frame: Frame, timestamp: number, config: TrackingConfig, crop: boolean): Candidate[] {
+    // Pose result to whole-picture coordinates.
+    const bodiesOf = (result: PoseLandmarkerResult, box?: Crop): Candidate[] => {
+        const { x, y, w, h } = box ?? { x: 0, y: 0, w: 1, h: 1 };
+        return result.landmarks.flatMap((points, i) => {
+            const world = result.worldLandmarks[i];
+            if (!world) return [];
+            const image = points.flatMap((p) => [x + p.x * w, y + p.y * h, p.z * w, p.visibility ?? 0]); // z scales like x
+            return [{ image, world: xyz(world), ...(box && { boxes: [x, y, w, h], score: box.score }) }];
         });
-}
+    };
 
-/** One crop scaled to CROP_SIZE and posed alone. */
-function poseCrop(models: ModelSet, frame: Frame, crop: Crop): Candidate[] {
-    const [width, height] = size(frame);
-    const scale = CROP_SIZE / Math.max(crop.w * width, crop.h * height);
-    const canvas = new OffscreenCanvas(Math.max(8, Math.round(crop.w * width * scale)), Math.max(8, Math.round(crop.h * height * scale)));
-    if (Math.min(canvas.width, canvas.height) < MIN_CROP_SIDE) return [];
-    canvas.getContext('2d')!.drawImage(frame, crop.x * width, crop.y * height, crop.w * width, crop.h * height, 0, 0, canvas.width, canvas.height);
+    if (!crop) {
+        const result = models.pose?.detectForVideo(frame, timestamp);
+        return result ? bodiesOf(result) : [];
+    }
     try {
-        return bodiesOf(models.onePose!.detect(canvas), crop);
+        const [width, height] = 'displayWidth' in frame ? [frame.displayWidth, frame.displayHeight] : [frame.width, frame.height];
+        const boxes: Crop[] = (models.persons?.detect(frame).detections ?? [])
+            .flatMap(({ boundingBox: box, categories }) =>
+                box && box.width > 0 && box.height >= MIN_PERSON * height ? [{ ...box, score: categories[0]?.score ?? 0 }] : [])
+            .sort((a, b) => b.width * b.height - a.width * a.height)
+            .slice(0, detectCount(config))
+            .map(({ originX, originY, width: boxW, height: boxH, score }) => {
+                const left   = Math.max(0, originX - boxW * CROP_MARGIN);
+                const top    = Math.max(0, originY - boxH * CROP_MARGIN);
+                const right  = Math.min(width, originX + boxW * (1 + CROP_MARGIN));
+                const bottom = Math.min(height, originY + boxH * (1 + CROP_MARGIN));
+                return { x: left / width, y: top / height, w: (right - left) / width, h: (bottom - top) / height, score };
+            });
+        if (!boxes.length) {
+            // Nobody found: the whole picture, in image mode (video mode divides by zero when called now and then).
+            const result = models.onePose?.detect(frame);
+            return result ? bodiesOf(result) : [];
+        }
+        return boxes.flatMap((box) => {
+            const [srcX, srcY, srcW, srcH] = [box.x * width, box.y * height, box.w * width, box.h * height];
+            const scale = CROP_SIZE / Math.max(srcW, srcH);
+            const [cropW, cropH] = [Math.round(srcW * scale), Math.round(srcH * scale)];
+            if (Math.min(cropW, cropH) < MIN_CROP_SIDE) return [];
+            const canvas = new OffscreenCanvas(cropW, cropH);
+            canvas.getContext('2d')!.drawImage(frame, srcX, srcY, srcW, srcH, 0, 0, cropW, cropH);
+            try {
+                return bodiesOf(models.onePose!.detect(canvas), box);
+            } catch {
+                return []; // loses this person, this frame
+            }
+        });
     } catch {
-        return []; // costs this person this frame
+        return []; // loses this frame, not the run
     }
 }
-
-const size = (frame: Frame) => ('displayWidth' in frame ? [frame.displayWidth, frame.displayHeight] : [frame.width, frame.height]);

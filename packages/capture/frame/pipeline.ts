@@ -15,7 +15,7 @@ import {
     LandmarkTracker,
 } from './tracks';
 
-export interface RawPose {
+interface RawPose {
     image: number[];    // 33 x 4: x, y, z, visibility; x and y 0-1 in the image
     world: number[];    // 33 x 3, MediaPipe axes
     score?: number;     // person detector score for the crop, 0-1
@@ -30,7 +30,7 @@ export interface RawHand {
 }
 
 /** MediaPipe's face output as it comes. */
-export interface RawFace {
+interface RawFace {
     blendshapes: readonly { categoryName: string; score: number }[];  // any order
     matrix: number[];                                                 // 16, column-major
 }

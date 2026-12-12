@@ -1,322 +1,287 @@
 import {
     BLENDSHAPE_COUNT,
     forwardKinematics,
+    IDENTITY,
     JOINT_COUNT,
     JOINT_INDEX,
     JOINT_NAMES,
     JOINT_PARENTS,
+    vecAt,
     type CaptureBody,
     type CaptureFrame,
     type JointName,
     type JointState,
     type MotionFrame,
     type Skeletons,
-    IDENTITY,
-    vecAt,
 } from '@/schema';
 import { MathUtils, Quaternion, Vector3 } from 'three';
+import { DEFAULT_FILTER, MotionFilter, type FilterOptions } from './filter';
 import { HandSolver, type HandSolution } from './hands';
-import { IDLE_POSES } from './idle';
-import { JointTracking } from './joints';
-import { continueQuaternion, limitTwist, yawOf } from './aim';
+import { IDLE_POSE } from './idle';
+import { JointTracker } from './joints';
 import {
     AIMS,
     aimJoint,
     estimateChest,
     estimateHead,
     estimatePelvis,
+    HINGES,
     measureChest,
     measureFoot,
     measureHand,
     measurePelvis,
+    placeMiddle,
     restDirection,
 } from './measure';
-import { PostureDetector, type Posture } from './posture';
 import { RootEstimator } from './root';
+import { limitTwist, readPoint, yawOf } from './rotation';
 
-const HOLD_SECONDS = 0.5; // L1: how long a lost joint keeps its last rotation
-const IDLE_FADE_SECONDS = 1; // L2: how long it then takes to reach the fallback
-/** A joint rejoins its measurement over at least this long, at most RETURN_SPEED rad/s. Short, as the limb is wrong while fading. */
-const RETURN_FADE_SECONDS = 0.1;
-const RETURN_SPEED = 12;
-/** Top pelvis turn speed (a quick spin); faster is a front/back mix-up, not motion. */
-const PELVIS_SPEED = 4 * Math.PI;
+const HOLD_SECONDS = 0.5;          // a lost joint holds its last rotation
+const RELAX_SECONDS = 1;           // then fades to its fallback
+const RETURN_SECONDS = 0.1;        // a found joint fades back in at least this long
+const RETURN_SPEED = 12;           // and at most this fast, rad/s
+const PELVIS_SPEED = 4 * Math.PI;  // rad/s; faster is a front/back mix-up
 
 const degrees = (value: number) => (value * Math.PI) / 180;
 
-/** Bones whose twist is only weakly measured, so a noisy frame can't spin them too far. */
-const TWIST_LIMITS: Partial<Record<JointName, { axis: Vector3; limit: number }>> = {
-    left_shoulder: { axis: restDirection('left_elbow'), limit: degrees(100) },
-    right_shoulder: { axis: restDirection('right_elbow'), limit: degrees(100) },
-    left_hip: { axis: restDirection('left_knee'), limit: degrees(60) },
-    right_hip: { axis: restDirection('right_knee'), limit: degrees(60) },
+/** Caps on weakly measured twists. */
+const TWIST_LIMITS: Partial<Record<JointName, { localDir: Vector3; limit: number }>> = {
+    left_shoulder:  { localDir: restDirection('left_elbow'),  limit: degrees(100) },
+    right_shoulder: { localDir: restDirection('right_elbow'), limit: degrees(100) },
+    left_hip:       { localDir: restDirection('left_knee'),   limit: degrees(60) },
+    right_hip:      { localDir: restDirection('right_knee'),  limit: degrees(60) },
 };
 
-/** Which joints must be trusted before a joint's rotation can be measured. */
-function requirements(joint: JointName): readonly JointName[] {
-    if (joint === 'pelvis') return ['left_hip', 'right_hip', 'left_shoulder', 'right_shoulder'];
-    // The neck needs only the ears, which its own flag covers.
-    if (joint === 'neck') return ['neck'];
-    const child = AIMS[joint];
-    return child ? [joint, child] : [joint];
-}
-const REQUIREMENTS = JOINT_NAMES.map(requirements).map((names) => names.map((n) => JOINT_INDEX[n]));
+/** Joints that must be trusted to measure each joint: itself and its aim child (the neck: only its own flag, the ears). */
+const REQUIREMENTS: readonly number[][] = JOINT_NAMES.map((name) => {
+    const names: JointName[] =
+        name === 'pelvis' ? ['left_hip', 'right_hip', 'left_shoulder', 'right_shoulder']
+        : name === 'neck' || !AIMS[name] ? [name]
+        : [name, AIMS[name]!];
+    return names.map((other) => JOINT_INDEX[other]);
+});
 
-/** These carry no rotation of their own, and share the state of the joint above. */
+/** Nothing below them to turn: they copy the joint above. */
 const ENDS: ReadonlySet<JointName> = new Set(['left_hand', 'right_hand', 'left_foot', 'right_foot']);
 
-const SPINE_SHARE: Partial<Record<JointName, number>> = { spine1: 1 / 3, spine2: 2 / 3 };
+/** How a joint is known: seen, placed between seen neighbours, held through a gap, or relaxed to its fallback. */
+type TrackState = 'observed' | 'guessed' | 'persisted' | 'relaxed';
+const REPORTED: Record<TrackState, JointState> = { observed: 'observed', guessed: 'inferred', persisted: 'persisted', relaxed: 'inferred' };
 
-interface Track {
-    state: JointState | null;
-    from: Quaternion; // the output when this state began, so a change can never pop
-    since: number;
-    fade: number;
+interface JointTrack {
+    state: TrackState | null;
+    since: number;              // when it began
+    from: Quaternion;           // output when the state changed, so changes never pop
+    fade: number;               // seconds from `from` to the target
     lastSeen: number;
-    lastConfidence: number;
+    lastConf: number;
 }
 
-export interface BodySolverOptions {
-    imageAspect?: number; // width / height of the camera image
-    tracking?: JointTracking;
-    posture?: PostureDetector;
+interface BodySolverOptions {
+    imageAspect?: number;       // camera image width / height
+    tracker?: JointTracker;
+    filter?: FilterOptions;     // smoothing of the output
 }
 
-/**
- * Capture frames to complete motion frames. Each joint is `observed`, `held` through a short gap,
- * then `inferred` (fading to a posture pose). Joints are solved apart, in world space; only rotations are output.
- */
+/** Capture frames to motion frames. Each joint is `observed`, then `persisted` through a short gap, then `inferred`. */
 export class BodySolver {
-    private readonly tracking: JointTracking;
-    private readonly postures: PostureDetector;
+    private readonly tracker: JointTracker;
     private readonly root: RootEstimator;
+    private readonly filter: MotionFilter;
     private readonly local = Array.from({ length: JOINT_COUNT }, () => new Quaternion());
     private readonly world = Array.from({ length: JOINT_COUNT }, () => new Quaternion());
-    private readonly tracks: Track[] = Array.from({ length: JOINT_COUNT }, () => ({
-        state: null,
-        from: new Quaternion(),
-        since: 0,
-        fade: 0,
-        lastSeen: -Infinity,
-        lastConfidence: 0,
+    private readonly tracks: JointTrack[] = Array.from({ length: JOINT_COUNT }, () => ({
+        state: null, since: 0, from: new Quaternion(), fade: 0, lastSeen: -Infinity, lastConf: 0,
     }));
+    private readonly hands = { left: new HandSolver('left'), right: new HandSolver('right') };
+    private handSolutions: { left: HandSolution; right: HandSolution } | null = null;
     private started = false;
     private lastT = 0;
     private lastMotion: MotionFrame | null = null;
-    private lastPosture: Posture | null = null;
-    private readonly hands = { left: new HandSolver('left'), right: new HandSolver('right') };
-    private handSolutions: { left: HandSolution; right: HandSolution } | null = null;
 
-    constructor(
-        private readonly skeletons: Skeletons,
-        options: BodySolverOptions = {},
-    ) {
-        this.tracking = options.tracking ?? new JointTracking();
-        this.postures = options.posture ?? new PostureDetector();
+    constructor(private readonly skeletons: Skeletons, options: BodySolverOptions = {}) {
+        this.tracker = options.tracker ?? new JointTracker();
         this.root = new RootEstimator(options.imageAspect ?? 16 / 9);
-    }
-
-    get posture(): Posture {
-        return this.postures.current;
-    }
-
-    /** Pass null to go back to automatic detection. */
-    setPosture(posture: Posture | null): void {
-        this.postures.override = posture;
-    }
-
-    private updateTrust(frame: CaptureFrame): Uint8Array {
-        const { body, face } = frame;
-        const observed = body ? Uint8Array.from(body.joints.observed) : new Uint8Array(JOINT_COUNT);
-        const visibility = body ? Float32Array.from(body.joints.conf) : new Float32Array(JOINT_COUNT);
-        // The head is only measured by the face tracker. Pose landmarks are an estimate of it.
-        observed[JOINT_INDEX.head] = face ? 1 : 0;
-        visibility[JOINT_INDEX.head] = face ? 1 : 0;
-        return this.tracking.update(frame.t, observed, visibility, body !== undefined);
-    }
-
-    private updatePosture(t: number, body: CaptureBody | undefined, trusted: Uint8Array): Posture {
-        const thighs: Vector3[] = [];
-        const point = (joint: JointName) =>
-            new Vector3().fromArray(body!.joints.pos3d, JOINT_INDEX[joint] * 3);
-        if (body) {
-            for (const [hip, knee] of [['left_hip', 'left_knee'], ['right_hip', 'right_knee']] as const) {
-                if (trusted[JOINT_INDEX[hip]] && trusted[JOINT_INDEX[knee]]) {
-                    thighs.push(point(knee).sub(point(hip)).normalize());
-                }
-            }
-        }
-        const forward = new Vector3(0, 0, 1).applyQuaternion(this.world[0]!);
-        return this.postures.update(t, thighs, forward);
-    }
-
-    /** The world rotation of a measured joint, or null if it can't be measured this frame. */
-    private measure(
-        name: JointName,
-        joint: number,
-        parentWorld: Quaternion,
-        body: CaptureBody | undefined,
-        faceRotation: Quaternion | null,
-        chest: Quaternion | null,
-        trusted: Uint8Array,
-    ): { rotation: Quaternion; twistKnown: number } | null {
-        // A tracked hand measures the wrist better than the body's few hand points.
-        if (name === 'left_wrist' || name === 'right_wrist') {
-            const palm = this.handSolutions?.[name === 'left_wrist' ? 'left' : 'right'].palm;
-            if (palm && trusted[joint]) return { rotation: palm, twistKnown: 1 };
-        }
-        if (!REQUIREMENTS[joint]!.every((required) => trusted[required])) return null;
-        if (name === 'head') return faceRotation && { rotation: faceRotation, twistKnown: 1 };
-        if (!body) return null;
-
-        const base = this.started ? this.world[joint]! : parentWorld;
-        const known = (rotation: Quaternion) => ({ rotation, twistKnown: 1 });
-        if (name === 'pelvis') return known(measurePelvis(body, base));
-        if (name === 'spine3') return chest && known(chest);
-        const share = SPINE_SHARE[name];
-        if (share !== undefined) return chest && known(this.world[0]!.clone().slerp(chest, share));
-        if (name === 'left_wrist') return known(measureHand(body, 'left', base));
-        if (name === 'right_wrist') return known(measureHand(body, 'right', base));
-        if (name === 'left_ankle') return known(measureFoot(body, 'left', base));
-        if (name === 'right_ankle') return known(measureFoot(body, 'right', base));
-        return aimJoint(name, base, parentWorld, body, (other) => trusted[JOINT_INDEX[other]] === 1);
-    }
-
-    /** What a joint does with nothing to measure, as a local rotation. */
-    private fallback(
-        name: JointName,
-        joint: number,
-        parentWorld: Quaternion,
-        body: CaptureBody | undefined,
-        chest: Quaternion | null,
-        posture: Posture,
-    ): Quaternion {
-        const toLocal = (world: Quaternion) => parentWorld.clone().invert().multiply(world);
-        const share = SPINE_SHARE[name];
-        if (name === 'pelvis' && chest) return estimatePelvis(chest);
-        if (name === 'spine3' && chest) return toLocal(chest);
-        if (share !== undefined && chest) return toLocal(this.world[0]!.clone().slerp(chest, share));
-        if (name === 'head' && body) return toLocal(estimateHead(body, this.world[joint]!));
-
-        const idle = IDLE_POSES[posture][joint]!;
-        // Hidden legs hang straight down whichever way the hips lean, and only follow their turn.
-        if (name === 'left_hip' || name === 'right_hip') {
-            return toLocal(yawOf(parentWorld).multiply(idle));
-        }
-        return idle;
-    }
-
-    private nextState(track: Track, measured: boolean, t: number): JointState {
-        if (measured) return 'observed';
-        return t - track.lastSeen < HOLD_SECONDS ? 'persisted' : 'inferred';
-    }
-
-    /** Metres per picture height where the person stands, or 0 before the first measurement. */
-    get metresPerImage(): number {
-        return this.root.metresPerImage;
+        this.filter = new MotionFilter(options.filter ?? DEFAULT_FILTER);
     }
 
     solve(frame: CaptureFrame): MotionFrame {
-        const { t, body, face } = frame;
-        const trusted = this.updateTrust(frame);
-        // The detector blinked: nothing new was measured, so the body stays exactly as it was.
-        if (this.tracking.blinking && this.lastMotion) return { ...this.lastMotion, t };
-        const posture = this.updatePosture(t, body, trusted);
-        const postureChanged = posture !== this.lastPosture;
-        this.lastPosture = posture;
+        const { t, face } = frame;
+        const { trust, blink } = this.updateTrust(frame);
+        // A detector blink: keep the last frame.
+        if (blink && this.lastMotion) return { ...this.lastMotion, t };
+        const { body, seen, inferred } = this.inferLimbs(frame.body, trust);
 
         this.handSolutions = {
             left: this.hands.left.update(t, frame.leftHand),
             right: this.hands.right.update(t, frame.rightHand),
         };
+        const faceRot = face ? new Quaternion().fromArray(face.headRotation) : null;
+        const shouldersSeen = trust[JOINT_INDEX.left_shoulder] === 1 && trust[JOINT_INDEX.right_shoulder] === 1;
+        const chestBasis = this.started ? this.world[JOINT_INDEX.spine3]! : new Quaternion();
+        const chest = !body || !shouldersSeen ? null
+            : trust[JOINT_INDEX.spine3] ? measureChest(body, chestBasis)
+            : estimateChest(body, chestBasis);
 
-        const faceRotation = face ? new Quaternion().fromArray(face.headRotation) : null;
-        const chestJoint = JOINT_INDEX.spine3;
-        const shouldersSeen =
-            trusted[JOINT_INDEX.left_shoulder] === 1 && trusted[JOINT_INDEX.right_shoulder] === 1;
-        const chestBase = this.started ? this.world[chestJoint]! : new Quaternion();
-        const chest = !body || !shouldersSeen
-            ? null
-            : trusted[chestJoint]
-                ? measureChest(body, chestBase)
-                : estimateChest(body, chestBase);
-
-        const state: JointState[] = [];
-        const confidence = new Float32Array(JOINT_COUNT);
+        const srcs: JointState[] = [];
+        const conf = new Float32Array(JOINT_COUNT);
         const localRots = new Float32Array(JOINT_COUNT * 4);
 
         JOINT_NAMES.forEach((name, joint) => {
             const parent = JOINT_PARENTS[joint]!;
-            const parentWorld = parent < 0 ? new Quaternion() : this.world[parent]!;
-
+            const parentRot = parent < 0 ? new Quaternion() : this.world[parent]!;
             if (ENDS.has(name)) {
-                state.push(state[parent]!);
-                confidence[joint] = confidence[parent]!;
-                this.world[joint]!.copy(parentWorld);
+                srcs.push(srcs[parent]!);
+                conf[joint] = conf[parent]!;
+                this.world[joint]!.copy(parentRot);
                 localRots[joint * 4 + 3] = 1;
                 return;
             }
 
             const track = this.tracks[joint]!;
-            const measured = this.measure(name, joint, parentWorld, body, faceRotation, chest, trusted);
-            const next = this.nextState(track, measured !== null, t);
-            const changed = next !== track.state || (next === 'inferred' && postureChanged);
+            const measured = this.measure(body, name, joint, parentRot, faceRot, chest, seen);
+            const guessed = REQUIREMENTS[joint]!.some((required) => inferred[required]);
+            const next: TrackState = measured ? (guessed ? 'guessed' : 'observed') : t - track.lastSeen < HOLD_SECONDS ? 'persisted' : 'relaxed';
+            const changed = next !== track.state;
             if (changed) {
                 track.from.copy(this.local[joint]!);
-                // The change began at the last frame, which `from` shows.
-                track.since = this.started ? this.lastT : t;
+                track.since = this.started ? this.lastT : t; // `from` is the last frame's output
                 track.state = next;
             }
 
             let target: Quaternion;
             if (measured) {
-                target = parentWorld.clone().invert().multiply(measured.rotation);
-                const twist = TWIST_LIMITS[name];
-                if (twist) target = limitTwist(target, twist.axis, twist.limit);
+                const cap = TWIST_LIMITS[name];
+                target = parentRot.clone().invert().multiply(measured.rotation);
+                if (cap) target = limitTwist(target, cap.localDir, cap.limit);
+                const scores = REQUIREMENTS[joint]!.map((required) => body?.joints.conf[required] ?? 1); // a guess scores as low as the detector does
                 track.lastSeen = t;
-                const scores = REQUIREMENTS[joint]!.map((required) => body?.joints.conf[required] ?? 1);
-                track.lastConfidence = Math.min(...scores) * (twist ? 0.5 + 0.5 * measured.twistKnown : 1);
-                confidence[joint] = name === 'head' ? 1 : track.lastConfidence;
+                track.lastConf = Math.min(...scores) * (cap ? 0.5 + 0.5 * measured.twistKnown : 1);
+                conf[joint] = name === 'head' ? 1 : track.lastConf;
             } else if (next === 'persisted') {
                 target = track.from;
-                confidence[joint] = track.lastConfidence * (1 - (t - track.lastSeen) / HOLD_SECONDS);
+                conf[joint] = track.lastConf * (1 - (t - track.lastSeen) / HOLD_SECONDS);
             } else {
-                target = this.fallback(name, joint, parentWorld, body, chest, posture);
+                target = this.fallback(body, name, joint, parentRot, chest);
             }
 
             if (changed) {
-                const returning = Math.max(RETURN_FADE_SECONDS, track.from.angleTo(target) / RETURN_SPEED);
-                track.fade = !this.started ? 0 : next === 'observed' ? returning : IDLE_FADE_SECONDS;
+                const returning = Math.max(RETURN_SECONDS, track.from.angleTo(target) / RETURN_SPEED);
+                track.fade = !this.started ? 0 : measured ? returning : RELAX_SECONDS;
             }
             const progress = track.fade > 0 ? MathUtils.smoothstep(t - track.since, 0, track.fade) : 1;
+            const last = this.local[joint]!;
             const output = track.from.clone().slerp(target, progress).normalize();
             if (name === 'pelvis' && this.started) {
                 const most = PELVIS_SPEED * Math.max(t - this.lastT, 0);
-                const angle = this.local[joint]!.angleTo(output);
-                if (angle > most) output.copy(this.local[joint]!.clone().slerp(output, most / angle));
+                const angle = last.angleTo(output);
+                if (angle > most) output.copy(last.clone().slerp(output, most / angle));
             }
-            this.local[joint]!.copy(continueQuaternion(output, this.local[joint]!));
-            this.world[joint]!.copy(parentWorld).multiply(this.local[joint]!);
-            state.push(next);
-            this.local[joint]!.toArray(localRots, joint * 4);
+            if (output.dot(last) < 0) output.set(-output.x, -output.y, -output.z, -output.w); // keep last frame's sign
+            last.copy(output).toArray(localRots, joint * 4);
+            this.world[joint]!.copy(parentRot).multiply(last);
+            srcs.push(REPORTED[next]);
         });
 
         this.started = true;
         this.lastT = t;
-        this.lastMotion = this.finish(frame, localRots, state, confidence, trusted, shouldersSeen);
+        this.lastMotion = this.filter.apply(this.finish(frame, localRots, srcs, conf, trust, shouldersSeen));
         return this.lastMotion;
     }
 
+    private updateTrust({ t, body, face }: CaptureFrame): { trust: Uint8Array; blink: boolean } {
+        const observed = body ? Uint8Array.from(body.joints.observed) : new Uint8Array(JOINT_COUNT);
+        const visibility = body ? Float32Array.from(body.joints.conf) : new Float32Array(JOINT_COUNT);
+        // Only the face tracker measures the head.
+        observed[JOINT_INDEX.head] = face ? 1 : 0;
+        visibility[JOINT_INDEX.head] = face ? 1 : 0;
+        return this.tracker.update(t, observed, visibility, body !== undefined);
+    }
+
+    /** Fills in the hidden rest of each limb below a seen shoulder or hip: an elbow or knee between seen ends is
+     *  placed, bent as last frame; anything else keeps the detector's own guess. `seen` is `trust` with those added. */
+    private inferLimbs(body: CaptureBody | undefined, trust: Uint8Array): { body: CaptureBody | undefined; seen: Uint8Array; inferred: Uint8Array } {
+        const inferred = new Uint8Array(JOINT_COUNT);
+        if (!body) return { body, seen: trust, inferred };
+        const pos3d = Float32Array.from(body.joints.pos3d);
+        const length = (joint: number) => readPoint(this.skeletons.body.offsets, joint).length();
+        for (const [upper, { mid, end }] of Object.entries(HINGES)) {
+            const [from, middle, to] = [upper as JointName, mid, end].map((name) => JOINT_INDEX[name]!);
+            if (!trust[from]) continue;
+            if (!trust[middle] && trust[to]) {
+                const bend = restDirection(mid).applyQuaternion(this.world[from]!);
+                placeMiddle(readPoint(pos3d, from), readPoint(pos3d, to), length(middle), length(to), bend).toArray(pos3d, middle * 3);
+            }
+            for (const joint of [middle, to]) inferred[joint] = trust[joint] ? 0 : 1;
+        }
+        return { body: { ...body, joints: { ...body.joints, pos3d } }, seen: trust.map((value, joint) => value | inferred[joint]!), inferred };
+    }
+
+    /** A joint's measured world rotation, or null. */
+    private measure(
+        body: CaptureBody | undefined,
+        name: JointName,
+        joint: number,
+        parentRot: Quaternion,
+        faceRot: Quaternion | null,
+        chest: Quaternion | null,
+        trust: Uint8Array,
+    ): { rotation: Quaternion; twistKnown: number } | null {
+        const known = (rotation: Quaternion) => ({ rotation, twistKnown: 1 });
+        // The hand tracker's palm beats the body's few hand points.
+        if (name === 'left_wrist' || name === 'right_wrist') {
+            const palm = this.handSolutions?.[name === 'left_wrist' ? 'left' : 'right'].palm;
+            if (palm && trust[joint]) return known(palm);
+        }
+        if (!REQUIREMENTS[joint]!.every((required) => trust[required])) return null;
+        if (name === 'head') return faceRot && known(faceRot);
+        if (!body) return null;
+
+        const basis = this.started ? this.world[joint]! : parentRot;
+        switch (name) {
+            case 'pelvis':      return known(measurePelvis(body, basis));
+            case 'spine1':      return chest && known(this.world[0]!.clone().slerp(chest, 1 / 3)); // spread the pelvis-to-chest turn
+            case 'spine2':      return chest && known(this.world[0]!.clone().slerp(chest, 2 / 3));
+            case 'spine3':      return chest && known(chest);
+            case 'left_wrist':  return known(measureHand(body, 'left', basis));
+            case 'right_wrist': return known(measureHand(body, 'right', basis));
+            case 'left_ankle':  return known(measureFoot(body, 'left', basis));
+            case 'right_ankle': return known(measureFoot(body, 'right', basis));
+        }
+        return aimJoint(name, basis, parentRot, body, (other) => trust[JOINT_INDEX[other]] === 1);
+    }
+
+    /** A local rotation for a joint with nothing to measure. */
+    private fallback(
+        body: CaptureBody | undefined,
+        name: JointName,
+        joint: number,
+        parentRot: Quaternion,
+        chest: Quaternion | null,
+    ): Quaternion {
+        const toLocal = (world: Quaternion) => parentRot.clone().invert().multiply(world);
+        if (name === 'pelvis' && chest) return estimatePelvis(chest);
+        if (name === 'spine3' && chest) return toLocal(chest);
+        if (name === 'spine1' && chest) return toLocal(this.world[0]!.clone().slerp(chest, 1 / 3));
+        if (name === 'spine2' && chest) return toLocal(this.world[0]!.clone().slerp(chest, 2 / 3));
+        if (name === 'head' && body) return toLocal(estimateHead(body, this.world[joint]!));
+        // Hidden legs hang straight down, following only the hips' turn.
+        if (name === 'left_hip' || name === 'right_hip') return toLocal(yawOf(parentRot).multiply(IDLE_POSE[joint]!));
+        return IDLE_POSE[joint]!;
+    }
+
+    /** Adds the root position, face and hands. */
     private finish(
         { t, body, face }: CaptureFrame,
         localRots: Float32Array,
         srcs: JointState[],
         conf: Float32Array,
-        trusted: Uint8Array,
+        trust: Uint8Array,
         shouldersSeen: boolean,
     ): MotionFrame {
         const motion: MotionFrame = { t, body: { rootPos: new Float32Array(3), localRots, srcs, conf } };
-        const hipsSeen = trusted[JOINT_INDEX.left_hip] === 1 && trusted[JOINT_INDEX.right_hip] === 1;
+        const hipsSeen = trust[JOINT_INDEX.left_hip] === 1 && trust[JOINT_INDEX.right_hip] === 1;
+        // Chest from pelvis, to place the body by its shoulders when the hips are hidden.
         const chestOffset = () => {
             const { positions } = forwardKinematics(this.skeletons.body, localRots, { pos: [0, 0, 0], rot: IDENTITY });
             const left = new Vector3(...vecAt(positions, JOINT_INDEX.left_shoulder));
@@ -326,7 +291,7 @@ export class BodySolver {
         this.root.update(t, body, hipsSeen, shouldersSeen, chestOffset).toArray(motion.body.rootPos);
 
         if (face && face.blendshapes.length === BLENDSHAPE_COUNT) motion.face = face;
-        // Hidden hands are still output, relaxed, so a character's fingers never stay flat.
+        // Hidden hands are output relaxed, so fingers never stay flat.
         if (this.handSolutions) {
             motion.leftHand = this.handSolutions.left.frame;
             motion.rightHand = this.handSolutions.right.frame;

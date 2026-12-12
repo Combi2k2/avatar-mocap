@@ -13,7 +13,7 @@ import { Quaternion, Vector3 } from 'three';
 
 export type FingerMap = Partial<Record<HandJointName, number>>;
 
-export interface FingerBone {
+interface FingerBone {
     bone: number;
     side: 'left' | 'right';
     joint: number; // hand joint index

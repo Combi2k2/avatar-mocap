@@ -1,14 +1,21 @@
 // The MediaPipe models the worker runs, created and closed to match the tracking config.
-import { FaceLandmarker, FilesetResolver, HandLandmarker, ObjectDetector, PoseLandmarker } from '@mediapipe/tasks-vision';
+import {
+    PoseLandmarker,
+    FaceLandmarker,
+    HandLandmarker,
+    ObjectDetector,
+    FilesetResolver,
+} from '@mediapipe/tasks-vision';
 import { LIGHTER } from './selector';
 import type { Device, TrackingConfig } from './protocol';
 
 type Fileset = Awaited<ReturnType<typeof FilesetResolver.forVisionTasks>>;
 
-/** Least bodies to look for, so the tracker can tell its people from the rest. */
-export const LOOK_FOR = 3;
+/** People followed, each with their own slot. */
+export const followCount = (config: TrackingConfig) => Math.max(1, config.people ?? 1);
 
-export const slotsOf = (config: TrackingConfig) => Math.max(1, config.people ?? 1);
+/** Bodies to detect: extra ones so the tracker can tell its people from bystanders (more for a log). */
+export const detectCount = (config: TrackingConfig) => Math.max(config.logCandidates ? 5 : 3, followCount(config));
 
 /** Closes the model if it isn't wanted; creates it if it is and is missing. */
 async function keep<T extends { close(): void }>(model: T | null, wanted: boolean, create: () => Promise<T>): Promise<T | null> {
@@ -18,13 +25,12 @@ async function keep<T extends { close(): void }>(model: T | null, wanted: boolea
 }
 
 export class ModelSet {
-    delegate: Device = 'GPU';
-    pose: PoseLandmarker | null = null;         // whole picture, video mode
-    face: FaceLandmarker | null = null;
-    hands: HandLandmarker | null = null;
-    persons: ObjectDetector | null = null;      // per person: where each one is
-    onePose: PoseLandmarker | null = null;      // per person: one body from a crop
-    private stillFace: FaceLandmarker | null = null; // single pictures, apart from live tracking
+    delegate:   Device = 'GPU';
+    pose:       PoseLandmarker | null = null;   // whole picture, video mode
+    face:       FaceLandmarker | null = null;
+    hands:      HandLandmarker | null = null;
+    persons:    ObjectDetector | null = null;   // per person: where each one is
+    onePose:    PoseLandmarker | null = null;   // per person: one body from a crop
 
     private constructor(private readonly files: Fileset, private readonly assetBase: string) {}
 
@@ -64,7 +70,7 @@ export class ModelSet {
         }
         this.persons = await keep(this.persons, !!config.perPerson, () => this.createPersons());
         this.onePose = await keep(this.onePose, !!config.perPerson, () => this.createOnePose(config));
-        this.face = await keep(this.face, config.face, () => this.createFace(config));
+        this.face  = await keep(this.face,  config.face, ()  => this.createFace(config));
         this.hands = await keep(this.hands, config.hands, () => this.createHands(config));
         return { config, rebuilt };
     }
@@ -76,16 +82,6 @@ export class ModelSet {
         this.delegate = next;
     }
 
-    /** One face in a single picture: 478 x 3, or null. */
-    async findFace(image: ImageBitmap): Promise<number[] | null> {
-        this.stillFace ??= await FaceLandmarker.createFromOptions(this.files, {
-            runningMode: 'IMAGE',
-            numFaces: 1,
-            baseOptions: this.asset('face_landmarker.task'),
-        });
-        return this.stillFace.detect(image).faceLandmarks[0]?.flatMap((p) => [p.x, p.y, p.z]) ?? null;
-    }
-
     private asset(file: string) {
         return { modelAssetPath: `${this.assetBase}/models/${file}`, delegate: this.delegate };
     }
@@ -93,7 +89,7 @@ export class ModelSet {
     private createPose(config: TrackingConfig) {
         return PoseLandmarker.createFromOptions(this.files, {
             runningMode: 'VIDEO',
-            numPoses: Math.max(LOOK_FOR, slotsOf(config)),
+            numPoses: detectCount(config),
             outputSegmentationMasks: false,
             baseOptions: this.asset(`pose_landmarker_${config.model}.task`),
         });
@@ -120,7 +116,7 @@ export class ModelSet {
     private createFace(config: TrackingConfig) {
         return FaceLandmarker.createFromOptions(this.files, {
             runningMode: 'VIDEO',
-            numFaces: slotsOf(config),
+            numFaces: followCount(config),
             outputFaceBlendshapes: true,
             outputFacialTransformationMatrixes: true,
             baseOptions: this.asset('face_landmarker.task'),
@@ -130,7 +126,7 @@ export class ModelSet {
     private createHands(config: TrackingConfig) {
         return HandLandmarker.createFromOptions(this.files, {
             runningMode: 'VIDEO',
-            numHands: 2 * slotsOf(config),
+            numHands: 2 * followCount(config),
             baseOptions: this.asset('hand_landmarker.task'),
         });
     }

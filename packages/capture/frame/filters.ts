@@ -64,8 +64,8 @@ export interface SmoothingOptions {
     beta: number;       // higher follows fast motion more closely
 }
 
-/** Tuned on dance videos: cuts detector snaps, for about one frame of extra lag. */
-export const DEFAULT_SMOOTHING: SmoothingOptions = { minCutoff: 2, beta: 0.5 };
+/** Tuned on a webcam log: strong when still, while fast moves lag about one frame. */
+export const DEFAULT_SMOOTHING: SmoothingOptions = { minCutoff: 0.5, beta: 5 };
 
 
 /** One Euro filters over a flat array of coordinates. */

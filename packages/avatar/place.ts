@@ -1,76 +1,93 @@
-// Camera-view placement: the person's size and support, the character placed to match, eased over time.
-import { Quaternion, Vector3 } from 'three';
-import {
-    L_ANKLE, L_ELBOW, L_HIP, L_KNEE, L_WRIST,
-    R_ANKLE, R_ELBOW, R_HIP, R_KNEE, R_WRIST,
-    type CaptureBody,
-    type JointName,
-    type MotionFrame,
-} from '@/schema';
+// Places the character so its visible parts match the person's centroid and polygon area.
+// Lengths are in picture heights.
+import { Quaternion, ShapeUtils, Vector2, Vector3 } from 'three';
+import type { CaptureBody, JointName } from '@/schema';
 
-/** Where the video's camera saw a person, for the `camera` view. */
-export interface CameraPlace {
-    root: ArrayLike<number>; // metres across and up from the picture's centre
-    metresPerImage: number;
-    height: number; // standing height, same units as `root`
-    hipHeight: number; // standing hip height, same units
-    t?: number; // seconds, for easing
-    /** What they rest on: its height (like `root`) and how far the character's same joints hang below its hips. Without it, they stand. */
-    feet?: { y: number; drop: number };
+export type PlacePart = JointName | 'leftEye' | 'rightEye';
+
+/** One visible part. */
+interface PlacePoint {
+    part: PlacePart;
+    pos: Vector2;   // in the image, 0-1
 }
 
-/** Assumed vertical field of view of the video's camera; it only sets how far away people look. */
+/** One person's visible parts at one time. */
+export interface PlaceFrame {
+    pts: PlacePoint[];
+    t: number;      // seconds
+}
+
+/** Assumed vertical field of view, degrees. */
 export const CAMERA_FOV = 40;
-/** The way the video's camera looks. */
-const AXIS = new Vector3(0, 0, -1);
+/** Depth at which one unit fills the picture's height. */
+const UNIT_DEPTH = 1 / (2 * Math.tan((CAMERA_FOV * Math.PI) / 360));
+const LOOK_DIR   = new Vector3(0, 0, -1);
 
-/** The turn from the camera's axis to its line of sight to (x, y, -depth). */
-export function sightTurn(x: number, y: number, depth: number): Quaternion {
-    return new Quaternion().setFromUnitVectors(AXIS, new Vector3(x, y, -depth).normalize());
+/** Turn from the camera's axis to the points' centroid: poses are solved relative to that line. */
+export function sightTurn(pts: readonly Vector2[]): Quaternion {
+    const { x, y } = centroid(pts);
+    return new Quaternion().setFromUnitVectors(LOOK_DIR, new Vector3(x, y, -UNIT_DEPTH).normalize());
 }
 
-/** A character's size standing at rest and at scale 1, in the same units as its bones. */
-export interface CharacterSize {
-    height: number;
-    hipHeight: number;
+/** Each part's pose landmark. */
+const LANDMARKS: readonly [PlacePart, number][] = [
+    ['leftEye', 2],         ['rightEye', 5],
+    ['left_shoulder', 11],  ['right_shoulder', 12],
+    ['left_elbow', 13],     ['right_elbow', 14],
+    ['left_wrist', 15],     ['right_wrist', 16],
+    ['left_hip', 23],       ['right_hip', 24],
+    ['left_knee', 25],      ['right_knee', 26],
+    ['left_ankle', 27],     ['right_ankle', 28],
+];
+
+/** The parts the detector sees, not guesses. */
+export function makePlaceFrame(body: CaptureBody | undefined, t: number): PlaceFrame | null {
+    if (!body) return null;
+    const { pos2d, observed } = body.landmarks;
+    const pts = LANDMARKS.flatMap(([part, i]): PlacePoint[] => observed[i] ? [{
+        part,
+        pos: new Vector2(pos2d[i * 2], pos2d[i * 2 + 1]),
+    }] : []);
+    return { pts, t };
 }
 
-/**
- * One character's camera-view place (camera at the origin looking down -Z): where its hips go, its
- * scale (as tall as the person) and its line-of-sight turn. Null until the person's size is known.
- */
-export function placeForCamera(
-    place: CameraPlace,
-    size: CharacterSize,
-    fovDegrees = CAMERA_FOV,
-): { hips: Vector3; scale: number; turn: Quaternion } | null {
-    if (!(place.metresPerImage > 0)) return null;
-    // The depth at which one picture height spans `metresPerImage`.
-    const depth = place.metresPerImage / (2 * Math.tan((fovDegrees * Math.PI) / 360));
-    const scale = place.height / size.height;
-    const rootY = place.root[1]!;
-    // Put the character's support joint on theirs; else stand it.
-    const hipsY = place.feet
-        ? Math.min(rootY + place.height, Math.max(rootY - place.height, place.feet.y + scale * place.feet.drop))
-        : rootY + scale * size.hipHeight - place.hipHeight;
-    return {
-        hips: new Vector3(place.root[0]!, hipsY, -depth),
-        scale,
-        turn: sightTurn(place.root[0]!, place.root[1]!, depth),
+function centroid(pts: readonly Vector2[]): Vector2 {
+    return pts.reduce((sum, pt) => sum.add(pt), new Vector2()).divideScalar(pts.length || 1);
+}
+
+/** Area of the points' convex hull. */
+function polyArea(pts: readonly Vector2[]): number {
+    const sorted = [...pts].sort((a, b) => a.x - b.x || a.y - b.y);
+    const halfHull = (ordered: readonly Vector2[]) => {
+        const hull: Vector2[] = [];
+        for (const pt of ordered) {
+            while (hull.length >= 2) {
+                const [a, b] = hull.slice(-2) as [Vector2, Vector2];
+                if ((b.x - a.x) * (pt.y - a.y) - (b.y - a.y) * (pt.x - a.x) > 0) break;
+                hull.pop();
+            }
+            hull.push(pt);
+        }
+        return hull.slice(0, -1); // its end starts the other half
     };
+    return Math.abs(ShapeUtils.area([...halfHull(sorted), ...halfHull(sorted.reverse())]));
 }
 
-/** Easing time of the hips' height, seconds. */
-export const ANCHOR_SECONDS = 0.15;
-/** After a longer gap, snap. */
-const GAP_SECONDS = 0.5;
+const SCALE_SECONDS = 0.5;      // easing of the scale
+const MOVE_SECONDS  = 0.1;      // easing of the position
+const GAP_SECONDS   = 0.5;      // after a longer gap, snap
+const MIN_AREA      = 0.001;    // a smaller polygon can't set the scale
 
-/** Eases a value over time, whatever the frame rate; snaps on the first value and after a gap. */
-export class Eased {
+/** Moving average over time; snaps on the first value and after a gap. */
+class Eased {
     private value = 0;
     private last: number | null = null;
 
-    constructor(private readonly seconds = ANCHOR_SECONDS) {}
+    constructor(private readonly seconds: number) {}
+
+    get current(): number | null {
+        return this.last === null ? null : this.value;
+    }
 
     update(t: number, target: number): number {
         const dt = this.last === null ? Infinity : t - this.last;
@@ -84,109 +101,37 @@ export class Eased {
     }
 }
 
-/** `placeForCamera` over time, with the hips' height eased so the character doesn't jump. */
+/** Places one character over time. */
 export class CameraPlacer {
-    private readonly lift = new Eased();
+    private readonly scale = new Eased(SCALE_SECONDS); // picture heights per character unit
+    private readonly position = [new Eased(MOVE_SECONDS), new Eased(MOVE_SECONDS), new Eased(MOVE_SECONDS)] as const;
 
-    place(
-        place: CameraPlace | null,
-        size: CharacterSize,
-        fovDegrees?: number,
-    ): { hips: Vector3; scale: number; turn: Quaternion } | null {
-        const placed = place && placeForCamera(place, size, fovDegrees);
-        if (!place || !placed) {
-            this.lift.reset();
-            return null;
+    /** Where to stand, null until known. `seen`: the person's parts; `own`: the character's, posed at the origin. */
+    place(t: number, seen: readonly Vector2[], own: readonly Vector3[]): Vector3 | null {
+        const last = this.scale.current;
+        const [x, y, z] = this.position;
+        if (seen.length) {
+            const flat = own.map((pt) => new Vector2(pt.x, pt.y));
+            const seenArea = polyArea(seen);
+            const ownArea = polyArea(flat);
+            const measured = seenArea > MIN_AREA && ownArea > 0 ? Math.sqrt(seenArea / ownArea) : last;
+            if (measured !== null) {
+                const scale = this.scale.update(t, measured);
+                const to = centroid(seen);
+                const from = centroid(flat);
+                const depth = own.reduce((sum, pt) => sum + pt.z, 0) / own.length;
+                x.update(t, to.x - scale * from.x);
+                y.update(t, to.y - scale * from.y);
+                z.update(t, -UNIT_DEPTH - scale * depth);
+            }
         }
-        if (place.t !== undefined) placed.hips.y = place.root[1]! + this.lift.update(place.t, placed.hips.y - place.root[1]!);
-        return placed;
+        // Scaling by s looks the same as standing 1/s times as far.
+        const scale = this.scale.current;
+        return scale === null ? null : new Vector3(x.current!, y.current!, z.current!).divideScalar(scale);
     }
-}
 
-/** Typical body: legs 0.49 of height, hips a little above the leg. */
-const HEIGHT_PER_LEG = 1 / 0.49;
-const HIPS_PER_LEG = 1.1;
-
-const length = (body: CaptureBody, a: number, b: number) =>
-    Math.hypot(
-        body.landmarks.pos3d[a * 3]! - body.landmarks.pos3d[b * 3]!,
-        body.landmarks.pos3d[a * 3 + 1]! - body.landmarks.pos3d[b * 3 + 1]!,
-        body.landmarks.pos3d[a * 3 + 2]! - body.landmarks.pos3d[b * 3 + 2]!,
-    );
-
-/** The person's leg length (hip-knee-ankle, world units), averaged over frames that show one; 0 until then. */
-export function measureLeg(previous: number, body: CaptureBody | undefined): number {
-    if (!body) return previous;
-    const legs = [
-        [L_HIP, L_KNEE, L_ANKLE],
-        [R_HIP, R_KNEE, R_ANKLE],
-    ]
-        .filter((leg) => leg.every((i) => body.landmarks.conf[i]! > 0.6))
-        .map(([hip, knee, ankle]) => length(body, hip!, knee!) + length(body, knee!, ankle!));
-    if (legs.length === 0) return previous;
-    const leg = Math.max(...legs);
-    return previous === 0 ? leg : previous + (leg - previous) * 0.05;
-}
-
-/** Joints a body can rest on, with the detector's landmark for each. */
-const SUPPORTS: readonly (readonly [JointName, number])[] = [
-    ['left_ankle', L_ANKLE], ['right_ankle', R_ANKLE], ['left_knee', L_KNEE], ['right_knee', R_KNEE], ['left_hip', L_HIP], ['right_hip', R_HIP],
-    ['left_wrist', L_WRIST], ['right_wrist', R_WRIST], ['left_elbow', L_ELBOW], ['right_elbow', R_ELBOW],
-];
-/** Confidence at which a joint starts to count, and counts fully. */
-const SEEN = [0.35, 0.65] as const;
-/** Joints this close to the lowest (share of height) share the support. */
-const NEAR_LOWEST = 0.05;
-
-/**
- * What the person rests on: their lowest sure, in-picture joints of any kind (not just ankles).
- * Returns their height (like `rootPos`) and the character's same joints' drop below its hips, weighted to the lowest.
- */
-export function support(
-    body: CaptureBody | undefined,
-    metresPerImage: number,
-    height: number,
-    dropOf: (joint: JointName) => number | null,
-): { y: number; drop: number } | null {
-    if (!body) return null;
-    const seen: { y: number; drop: number; sure: number }[] = [];
-    for (const [joint, i] of SUPPORTS) {
-        const sure = Math.min(1, Math.max(0, (body.landmarks.conf[i]! - SEEN[0]) / (SEEN[1] - SEEN[0])));
-        const x = body.landmarks.pos2d[i * 2]!;
-        const y = body.landmarks.pos2d[i * 2 + 1]!;
-        const drop = dropOf(joint);
-        if (sure <= 0 || drop === null || x < 0 || x > 1 || y < 0 || y > 1) continue;
-        seen.push({ y: (0.5 - y) * metresPerImage, drop, sure });
+    reset(): void {
+        this.scale.reset();
+        this.position.forEach((eased) => eased.reset());
     }
-    if (seen.length === 0) return null;
-    const lowest = Math.min(...seen.map(({ y }) => y));
-    let total = 0, y = 0, drop = 0;
-    for (const joint of seen) {
-        const weight = joint.sure * Math.exp(-(joint.y - lowest) / (NEAR_LOWEST * height));
-        total += weight;
-        y += weight * joint.y;
-        drop += weight * joint.drop;
-    }
-    return total > 1e-6 ? { y: y / total, drop: drop / total } : null;
-}
-
-/** A person's `CameraPlace`, or null until their size is known. `dropOf` is `Character.jointDrop`. */
-export function cameraPlace(
-    leg: number,
-    motion: MotionFrame,
-    solver: { readonly metresPerImage: number },
-    body?: CaptureBody,
-    dropOf?: ((joint: JointName) => number | null) | null,
-): CameraPlace | null {
-    if (leg <= 0 || solver.metresPerImage <= 0) return null;
-    const height = leg * HEIGHT_PER_LEG;
-    const feet = dropOf ? support(body, solver.metresPerImage, height, dropOf) : null;
-    return {
-        root: motion.body.rootPos,
-        metresPerImage: solver.metresPerImage,
-        height,
-        hipHeight: leg * HIPS_PER_LEG,
-        t: motion.t,
-        ...(feet && { feet }),
-    };
 }

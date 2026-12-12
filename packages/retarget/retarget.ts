@@ -13,7 +13,6 @@ import { Quaternion, Vector3 } from 'three';
 import { FootPose } from './foot';
 import {
     prepareRig,
-    REQUIRED_JOINTS,
     type RigModel,
     type PreparedRig
 } from './rig';
@@ -23,11 +22,9 @@ export interface RetargetPose {
     positions: Map<number, Vector3>;    // model space: the hips, and followers
 }
 
-export interface RetargetOptions {
+interface RetargetOptions {
     footPose?: boolean; // lay feet that are down flat; on unless false
 }
-
-const DROP_SECONDS = 0.15; // how fast the body settles down onto a lower joint
 
 /**
  * Applies a user's motion to a character. Each bone gets the same world turn from a T-pose as
@@ -41,8 +38,6 @@ export class Retargeter {
     private readonly places: Vector3[];     // each bone's position this frame
     private readonly footPoses: FootPose[]; // left, right
     private origin: Vector3 | null = null;  // the user's root at the start, or after recentre
-    private lift = 0;                       // how far the hips are raised to keep feet above the floor
-    private lastT = -Infinity;
 
     constructor(
         rig: RigModel,
@@ -101,25 +96,13 @@ export class Retargeter {
         }
     }
 
-    /**
-     * With the whole body seen, stands the character on its lowest joint (a foot, the hips, a hand).
-     * Otherwise the lowest point is only a guess, so the height correction is held and the body stays
-     * where the camera sees it. Then lays feet that are down flat.
-     */
-    private poseFeet(frame: MotionFrame, dt: number, user: ArrayLike<number>, targets: (Quaternion | null)[], rootPos: Vector3): void {
-        const { joints, sides, floor, legLength, tPose } = this.rig;
-        const wholeBody = REQUIRED_JOINTS.every((joint) => joint === 'head' || frame.body.srcs[JOINT_INDEX[joint]] === 'observed');
-        if (wholeBody) {
-            const bodyBones = Object.values(joints).filter((bone): bone is number => bone !== undefined);
-            const wanted = floor - Math.min(...bodyBones.map((bone) => this.places[bone]!.y));
-            if (wanted >= this.lift || dt <= 0) this.lift = wanted;
-            else this.lift += (wanted - this.lift) * (1 - Math.exp(-dt / DROP_SECONDS));
-        }
-        rootPos.y += this.lift;
+    /** Lays feet that are down flat. */
+    private poseFeet(frame: MotionFrame, user: ArrayLike<number>, targets: (Quaternion | null)[], rootPos: Vector3): void {
+        const { sides, floor, legLength, tPose } = this.rig;
         const seen = sides.map(({ joint }) => frame.body.srcs[joint] === 'observed');
         if (this.options.footPose !== false) {
             sides.forEach(({ ankle, joint }, side) => {
-                const height = seen[side] ? (this.places[ankle]!.y + this.lift - floor) / legLength : null;
+                const height = seen[side] ? (this.places[ankle]!.y - floor) / legLength : null;
                 const turned = this.footPoses[side]!.update(frame.t, new Quaternion().fromArray(user, joint * 4), height);
                 targets[ankle] = this.toModel.clone().multiply(turned).multiply(tPose[ankle]!);
             });
@@ -152,8 +135,6 @@ export class Retargeter {
 
     apply(frame: MotionFrame): RetargetPose {
         const { bones, joints, tPose, restPositions, pelvis, followers } = this.rig;
-        const dt = this.lastT === -Infinity ? 0 : frame.t - this.lastT;
-        this.lastT = frame.t;
 
         const { body } = frame;
         const user = forwardKinematics(this.skeleton, body.localRots, { pos: vecAt(body.rootPos, 0), rot: IDENTITY }).rotations;
@@ -166,7 +147,7 @@ export class Retargeter {
         const rootPos = restPositions[pelvis]!.clone().add(this.rootMotion(frame));
         this.pose(targets, rootPos);
         this.poseHands(frame, user, targets);
-        this.poseFeet(frame, dt, user, targets, rootPos);
+        this.poseFeet(frame, user, targets, rootPos);
 
         const rotations = new Float32Array(bones.length * 4);
         bones.forEach(({ parent }, bone) => {

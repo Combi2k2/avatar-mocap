@@ -12,13 +12,13 @@ const MAIN_POINTS = [
     R_SHOULDER, R_ELBOW, R_WRIST, R_HIP, R_KNEE, R_ANKLE,
 ] as const;
 
-export interface TrackOptions {
+interface TrackOptions {
     lostSeconds: number;    // unmatched this long, a slot is freed
     minVisibility: number;  // landmarks below this stay out of the box
     minOverlap: number;     // least IoU to match a slot's box
 }
 
-export const DEFAULT_TRACK_OPTIONS: TrackOptions = {
+const DEFAULT_TRACK_OPTIONS: TrackOptions = {
     lostSeconds: 1,
     minVisibility: 0.5,
     minOverlap: 0.1,
@@ -73,7 +73,7 @@ interface Track {
 }
 
 /** An occupied slot this frame. */
-export interface SlotAssignment {
+interface SlotAssignment {
     slotId: number;     // 0 is the main person
     bodyId: number;     // index into this frame's bodies; -1 if hidden
     fresh: boolean;     // a new person took the slot: reset their motion

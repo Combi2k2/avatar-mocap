@@ -20,6 +20,9 @@ const POSE_LINES = [
     [28, 30], [28, 32],
 ] as const;
 
+const PERSON_COLOURS = ['#8e5bd8', '#d8467a'];  // each followed person after the main one, by slot
+const OTHER = 'rgba(160, 160, 160, 0.8)';       // people seen but not followed
+
 const FACE = '#35c7e0';
 const HAND = '#e04fb0';
 
@@ -52,46 +55,43 @@ function drawHand(canvas: HTMLCanvasElement, { image }: RawHand): void {
     for (let i = 0; i < 21; i++) context.fillRect(x(i) - 2, y(i) - 2, 4, 4);
 }
 
+/** Strokes a pose's lines between points in 0..1; a line given no colour is skipped. */
+function drawPose(canvas: HTMLCanvasElement, at: (i: number) => [number, number], colour: (a: number, b: number) => string | null, width: number): void {
+    const context = canvas.getContext('2d')!;
+    context.lineWidth = width;
+    for (const [a, b] of POSE_LINES) {
+        const stroke = colour(a, b);
+        if (!stroke) continue;
+        context.strokeStyle = stroke;
+        context.beginPath();
+        context.moveTo(at(a)[0] * canvas.width, at(a)[1] * canvas.height);
+        context.lineTo(at(b)[0] * canvas.width, at(b)[1] * canvas.height);
+        context.stroke();
+    }
+}
+
+/** The main person: their face, hands, and body coloured by what was seen. */
 export function drawOverlay(
     canvas: HTMLCanvasElement,
     body: CaptureBody | undefined,
     face: readonly number[] | undefined,
     hands: readonly (RawHand | undefined)[],
 ): void {
-    const context = canvas.getContext('2d')!;
-    context.clearRect(0, 0, canvas.width, canvas.height);
+    canvas.getContext('2d')!.clearRect(0, 0, canvas.width, canvas.height);
     if (face) drawFace(canvas, face);
     for (const hand of hands) if (hand) drawHand(canvas, hand);
     if (!body) return;
     const { pos2d: points, conf: visibility } = body.landmarks;
     const seen = (i: number) => isLandmarkObserved(points[i * 2]!, points[i * 2 + 1]!, visibility[i]!);
-    context.lineWidth = 3;
-    for (const [a, b] of POSE_LINES) {
-        context.strokeStyle = seen(a) && seen(b) ? SEEN : UNSEEN;
-        context.beginPath();
-        context.moveTo(points[a * 2]! * canvas.width, points[a * 2 + 1]! * canvas.height);
-        context.lineTo(points[b * 2]! * canvas.width, points[b * 2 + 1]! * canvas.height);
-        context.stroke();
-    }
+    drawPose(canvas, (i) => [points[i * 2]!, points[i * 2 + 1]!], (a, b) => (seen(a) && seen(b) ? SEEN : UNSEEN), 3);
 }
 
-/** Draws one person's pose, 33 x 4 image landmarks, in a single colour. */
-export function drawPerson(canvas: HTMLCanvasElement, image: ArrayLike<number>, colour: string, width = 3): void {
-    const context = canvas.getContext('2d')!;
-    context.lineWidth = width;
-    context.strokeStyle = colour;
-    for (const [a, b] of POSE_LINES) {
-        if (image[a * 4 + 3]! < 0.5 || image[b * 4 + 3]! < 0.5) continue;
-        context.beginPath();
-        context.moveTo(image[a * 4]! * canvas.width, image[a * 4 + 1]! * canvas.height);
-        context.lineTo(image[b * 4]! * canvas.width, image[b * 4 + 1]! * canvas.height);
-        context.stroke();
-    }
-}
-
-/** Draws people the tracker saw but isn't following, thin and grey. */
-export function drawOthers(canvas: HTMLCanvasElement, others: readonly number[][]): void {
-    for (const image of others) drawPerson(canvas, image, 'rgba(160, 160, 160, 0.8)', 2);
+/** Everyone else: the other followed people in their colours, then those not followed, thin and grey. Images are 33 x 4 landmarks. */
+export function drawPeople(canvas: HTMLCanvasElement, people: readonly { slot: number; image?: ArrayLike<number> | undefined }[], others: readonly number[][] = []): void {
+    const draw = (image: ArrayLike<number>, colour: string, width: number) =>
+        drawPose(canvas, (i) => [image[i * 4]!, image[i * 4 + 1]!], (a, b) => (image[a * 4 + 3]! < 0.5 || image[b * 4 + 3]! < 0.5 ? null : colour), width);
+    for (const { slot, image } of people) if (image && slot !== 0) draw(image, PERSON_COLOURS[(slot - 1) % PERSON_COLOURS.length]!, 3);
+    for (const image of others) draw(image, OTHER, 2);
 }
 
 /** Draws the solved skeleton, with the viewer looking along -Z for front, and along -X for side. */

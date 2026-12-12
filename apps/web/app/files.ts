@@ -8,7 +8,3 @@ export function saveFile(data: BlobPart, name: string, type: string): void {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
-/** A file name stamp like 2026-11-13_14-05-09. */
-export function stamp(date = new Date()): string {
-    return date.toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '-');
-}

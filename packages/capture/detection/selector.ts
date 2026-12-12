@@ -1,9 +1,9 @@
 // The page's choice of pose model: a guess from the device, then a step down while it runs slow.
 import type { Model } from './protocol';
 
-export interface DeviceHints {
+interface DeviceHints {
     cores?: number;     // navigator.hardwareConcurrency
-    memoryGB?: number;  // navigator.deviceMemory, Chrome only
+    memGB?: number;     // navigator.deviceMemory, Chrome only
     mobile?: boolean;
 }
 
@@ -11,31 +11,32 @@ export interface DeviceHints {
 export const LIGHTER: Record<Model, Model | null> = { heavy: 'full', full: 'lite', lite: null };
 
 /** A starting model from device hints. */
-export function initialModel({ cores, memoryGB, mobile }: DeviceHints): Model {
+export function initialModel({ cores, memGB, mobile }: DeviceHints): Model {
     if (mobile) return 'lite';
-    if ((cores !== undefined && cores <= 4) || (memoryGB !== undefined && memoryGB <= 4)) return 'lite';
+    if (cores !== undefined && cores <= 4) return 'lite';
+    if (memGB !== undefined && memGB <= 4) return 'lite';
     return 'full';
 }
 
-export interface ModelSelectorOptions {
-    minFps: number;         // below this for `seconds`, step down
-    seconds: number;
-    settleSeconds: number;  // ignored while a new model warms up
+interface ModelSelectorOptions {
+    minFps: number;
+    demoteSeconds: number;  // below `minFps` this long, step down
+    warmupSeconds: number;  // after a model starts, fps is ignored this long
 }
 
-export const DEFAULT_MODEL_SELECTOR: ModelSelectorOptions = { minFps: 22, seconds: 4, settleSeconds: 3 };
+const DEFAULT_MODEL_SELECTOR: ModelSelectorOptions = { minFps: 22, demoteSeconds: 4, warmupSeconds: 3 };
 
 /** Steps down to a lighter model while fps stays low; never back up, so it can't flap. */
 export class ModelSelector {
     private slowSince: number | null = null;
-    private settledAt: number;
+    private warmedAt: number;
 
     constructor(
         private current: Model,
         now: number,
         private readonly options: ModelSelectorOptions = DEFAULT_MODEL_SELECTOR,
     ) {
-        this.settledAt = now + options.settleSeconds;
+        this.warmedAt = now + options.warmupSeconds;
     }
 
     get model(): Model {
@@ -44,18 +45,18 @@ export class ModelSelector {
 
     /** `now` in seconds. Returns the model to switch to, or null. */
     sample(now: number, fps: number): Model | null {
-        if (now < this.settledAt) return null;
+        if (now < this.warmedAt) return null;
         if (fps >= this.options.minFps) {
             this.slowSince = null;
             return null;
         }
         this.slowSince ??= now;
-        if (now - this.slowSince < this.options.seconds) return null;
+        if (now - this.slowSince < this.options.demoteSeconds) return null;
         const next = LIGHTER[this.current];
         this.slowSince = null;
         if (!next) return null;
         this.current = next;
-        this.settledAt = now + this.options.settleSeconds;
+        this.warmedAt = now + this.options.warmupSeconds;
         return next;
     }
 }

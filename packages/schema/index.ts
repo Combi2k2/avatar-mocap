@@ -1,5 +1,4 @@
 export type {
-    BodyFrame,
     FaceFrame,
     HandFrame,
     JointState,
@@ -26,6 +25,5 @@ export {
     type HandJointName,
     type JointName,
 } from './skeleton';
-export { forwardKinematics, type WorldPose } from './kinematics';
-export { IDENTITY, quatAt, vecAt, type Quat, type Transform, type Vec3 } from './math';
-export { ridgeFit, solve } from './linear';
+export { forwardKinematics } from './kinematics';
+export { IDENTITY, vecAt } from './math';

@@ -85,7 +85,7 @@ export async function startTracking(options: DetectOptions): Promise<{
 }
 
 
-export interface DetectSection {
+interface DetectSection {
     start: number;
     length: number;
     fps: number;

@@ -13,7 +13,7 @@ const BLINKS = [
 ].map((name) => BLENDSHAPE_NAMES.indexOf(name as never));
 
 /** A score measured from neutral: 0 at neutral, 1 at full. */
-export const relativeScore = (score: number, neutral: number) =>
+const relativeScore = (score: number, neutral: number) =>
     Math.min(1, Math.max(0, (score - neutral) / Math.max(1 - neutral, 0.2)));
 
 const BINS = 100;    // histogram bins per blendshape, over scores 0 to 1
@@ -25,9 +25,9 @@ const WARM_UP = 30;  // frames seen before the median is trusted
  */
 export class FaceDriver {
     private readonly scores = new Float32Array(BLENDSHAPE_COUNT);
-    private lastT: number | null = null;
     private readonly neutral = new Float32Array(BLENDSHAPE_COUNT);
     private readonly counts = new Uint32Array(BLENDSHAPE_COUNT * BINS);
+    private lastT: number | null = null;
     private seen = 0;
 
     private observe(blendshapes: ArrayLike<number>): void {

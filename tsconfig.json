@@ -16,6 +16,6 @@
     "noEmit": true,
     "paths": { "@/*": ["./packages/*"] }
   },
-  "include": ["packages", "apps/web", "eval", "vitest.config.ts"],
+  "include": ["packages", "apps/web", "vitest.config.ts"],
   "exclude": ["apps/web/public", "apps/web/dist"]
 }

@@ -1,73 +1,56 @@
+// Reads a VRM file's expressions: named faces, each a mix of morphs.
 import type { Mesh, Object3D } from 'three';
+import type { GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import type { Expression } from './character';
 
-interface Bind {
-    node?: number; // VRM 1
-    mesh?: number; // VRM 0
-    index: number;
-    weight: number; // 0 to 1 in VRM 1, 0 to 100 in VRM 0
-}
-
-interface Source {
+interface Group {
     name: string;
-    binds: Bind[];
+    binds: {
+        node?: number;  // VRM 1
+        mesh?: number;  // VRM 0
+        index: number;
+        weight: number;
+    }[];
 }
 
-/** The parts of a loaded glTF that expressions need. */
-export interface GltfLike {
-    scene: Object3D;
-    parser: {
-        json: { extensions?: Record<string, unknown> };
-        associations: Map<unknown, { nodes?: number; meshes?: number; primitives?: number } | undefined>;
-    };
-}
-
-/** VRM 1 expressions, with preset names first, then custom ones. */
-function vrm1(extension: any): Source[] {
-    const groups = extension?.expressions ?? {};
-    return [...Object.entries(groups.preset ?? {}), ...Object.entries(groups.custom ?? {})].map(([name, value]: [string, any]) => ({
+/** Presets first, then custom ones. */
+function readVrm1(vrm: any): Group[] {
+    const { preset, custom } = vrm.expressions ?? {};
+    return [preset, custom].flatMap((groups) => Object.entries<any>(groups ?? {})).map(([name, group]) => ({
         name,
-        binds: (value?.morphTargetBinds ?? []).map((b: any) => ({ node: b.node, index: b.index, weight: b.weight ?? 1 })),
+        binds: (group?.morphTargetBinds ?? []).map(({ node, index, weight = 1 }: any) => ({ node, index, weight })),
     }));
 }
 
-/** VRM 0 blend shape groups. Unknown presets fall back to the group's own name. */
-function vrm0(extension: any): Source[] {
-    return (extension?.blendShapeMaster?.blendShapeGroups ?? []).map((group: any) => ({
-        name: group.presetName && group.presetName !== 'unknown' ? group.presetName : group.name,
-        binds: (group.binds ?? []).map((b: any) => ({ mesh: b.mesh, index: b.index, weight: (b.weight ?? 100) / 100 })),
+/** An unknown preset goes by the group's own name. */
+function readVrm0(vrm: any): Group[] {
+    return (vrm.blendShapeMaster?.blendShapeGroups ?? []).map(({ name, presetName, binds }: any) => ({
+        name: presetName && presetName !== 'unknown' ? presetName : name,
+        binds: (binds ?? []).map(({ mesh, index, weight = 100 }: any) => ({ mesh, index, weight: weight / 100 })),
     }));
 }
 
-/** Reads a VRM file's expressions, if it has any, as morphs on the loaded meshes. */
-export function readExpressions(gltf: GltfLike): Expression[] {
-    const extensions = gltf.parser.json.extensions ?? {};
-    const sources = extensions.VRMC_vrm ? vrm1(extensions.VRMC_vrm) : extensions.VRM ? vrm0(extensions.VRM) : [];
-    if (sources.length === 0) return [];
+/** A model's expressions, none if it isn't a VRM. */
+export function readExpressions({ scene, parser }: GLTF): Expression[] {
+    const { VRMC_vrm, VRM } = parser.json.extensions ?? {};
+    const groups = VRMC_vrm ? readVrm1(VRMC_vrm) : VRM ? readVrm0(VRM) : [];
+    if (!groups.length) return [];
 
-    // Meshes by the glTF node or mesh they came from. A node with several primitives loads as
-    // a group of meshes, and each one carries the morphs.
-    const byNode = new Map<number, Mesh[]>();
-    const byMesh = new Map<number, Mesh[]>();
-    const add = (map: Map<number, Mesh[]>, key: number | undefined, mesh: Mesh) =>
-        key !== undefined && map.set(key, [...(map.get(key) ?? []), mesh]);
-    gltf.scene.traverse((object) => {
+    // The file's node and mesh behind each loaded mesh; one with several primitives loads as several.
+    const { associations } = parser;
+    const loaded: { mesh: Mesh; nodeId: number | undefined; meshId: number | undefined }[] = [];
+    scene.traverse((object) => {
         const mesh = object as Mesh;
         if (!mesh.isMesh) return;
-        for (let o: Object3D | null = mesh; o; o = o.parent) {
-            const association = gltf.parser.associations.get(o);
-            if (association?.nodes !== undefined) {
-                add(byNode, association.nodes, mesh);
-                break;
-            }
-        }
-        add(byMesh, gltf.parser.associations.get(mesh)?.meshes, mesh);
+        let owner: Object3D | null = mesh;
+        while (owner && associations.get(owner)?.nodes === undefined) owner = owner.parent;
+        loaded.push({ mesh, nodeId: owner ? associations.get(owner)?.nodes : undefined, meshId: associations.get(mesh)?.meshes });
     });
 
-    return sources.map(({ name, binds }) => ({
+    return groups.map(({ name, binds }) => ({
         name,
-        binds: binds.flatMap(({ node, mesh, index, weight }) =>
-            (node !== undefined ? byNode.get(node) : mesh !== undefined ? byMesh.get(mesh) : undefined)?.map((m) => ({ mesh: m, index, weight })) ?? [],
-        ),
+        binds: binds.flatMap(({ node, mesh: source, index, weight }) => loaded
+            .filter(({ nodeId, meshId }) => (node !== undefined ? nodeId === node : source !== undefined && meshId === source))
+            .map(({ mesh }) => ({ mesh, index, weight }))),
     }));
 }
