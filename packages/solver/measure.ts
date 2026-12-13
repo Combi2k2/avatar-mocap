@@ -17,7 +17,10 @@ const Z = new Vector3(0, 0, 1);
 const TWIST_NONE = 0.15;        // `twist` ignores the pole below this strength
 const TWIST_FULL = 0.4;         // and trusts it fully from this
 const HIDDEN_PELVIS_YAW = 0.7;  // share of the chest's turn a hidden pelvis follows
-const FLAT_FOOT = new Vector3(0, -Math.sin(MathUtils.degToRad(14)), Math.cos(MathUtils.degToRad(14))); // ankle to toe on a flat foot (the ankle sits above the sole); measured on the lab clips
+const FLAT_DROP = MathUtils.degToRad(14);   // ankle to toe dips this much on a flat foot (the ankle sits above the sole), until measured
+const FLAT_RANGE = [0, MathUtils.degToRad(40)] as const;
+const FLAT_SAMPLES = 300;       // a person's flat foot from their last this many foot readings
+const FLAT_MIN_SAMPLES = 30;
 const SPREAD_FADE_START = 0.3;  // heel triangle spread where its roll starts to count
 const SPREAD_FADE_END = 0.8;    // and counts fully
 
@@ -132,13 +135,34 @@ export function measureHand(body: CaptureBody, side: 'left' | 'right', basis: Qu
     return orient(basis, restDirection(`${side}_hand`), worldAim, Z, knuckleLine);
 }
 
+/**
+ * How far a person's ankle-to-toe line dips on a flat foot. Detectors differ, and differ by person,
+ * so it is learnt: feet are mostly flat, and the median of recent readings is taken as flat.
+ */
+export class FlatFoot {
+    private readonly drops: number[] = [];
+
+    /** The flat foot's ankle-to-toe direction, at rest. */
+    get direction(): Vector3 {
+        const drop = this.drops.length < FLAT_MIN_SAMPLES ? FLAT_DROP
+            : MathUtils.clamp([...this.drops].sort((a, b) => a - b)[this.drops.length >> 1]!, ...FLAT_RANGE);
+        return new Vector3(0, -Math.sin(drop), Math.cos(drop));
+    }
+
+    add(worldAim: Vector3): void {
+        this.drops.push(-Math.asin(MathUtils.clamp(worldAim.y / worldAim.length(), -1, 1)));
+        if (this.drops.length > FLAT_SAMPLES) this.drops.shift();
+    }
+}
+
 /** Aims the flat foot at the toe, and rolls it by the heel-ankle-toe triangle; a thin triangle is noise, so its roll fades. */
-export function measureFoot(body: CaptureBody, side: 'left' | 'right', basis: Quaternion): Quaternion {
+export function measureFoot(body: CaptureBody, side: 'left' | 'right', basis: Quaternion, flat: FlatFoot): Quaternion {
     const ankle = at(body, `${side}_ankle`);
     const toe = at(body, `${side}_foot`);
     const heel = landmark(body, side === 'left' ? L_HEEL : R_HEEL);
     const worldAim = between(ankle, toe);
-    const rotation = aim(basis, FLAT_FOOT, worldAim);
+    const rotation = aim(basis, flat.direction, worldAim);
+    flat.add(worldAim);
 
     const back = ankle.clone().sub(heel);
     const ahead = toe.clone().sub(heel);

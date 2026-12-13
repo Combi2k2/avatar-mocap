@@ -1,5 +1,7 @@
-// Places the character so its visible parts match the person's centroid and polygon area.
-// Lengths are in picture heights.
+// Places characters so their hips land on their people's hips, all at one shared depth: each
+// person's polygon area against their character's gives a scale, and the median over everyone,
+// eased slowly, sets how far away they all stand. One person's depth from the area alone swings
+// with every stretch and crouch. Lengths are in picture heights.
 import { Quaternion, ShapeUtils, Vector2, Vector3 } from 'three';
 import type { CaptureBody, JointName } from '@/schema';
 
@@ -73,7 +75,7 @@ function polyArea(pts: readonly Vector2[]): number {
     return Math.abs(ShapeUtils.area([...halfHull(sorted), ...halfHull(sorted.reverse())]));
 }
 
-const SCALE_SECONDS = 0.5;      // easing of the scale
+const SCALE_SECONDS = 2;        // easing of the shared scale
 const MOVE_SECONDS  = 0.1;      // easing of the position
 const GAP_SECONDS   = 0.5;      // after a longer gap, snap
 const MIN_AREA      = 0.001;    // a smaller polygon can't set the scale
@@ -101,37 +103,47 @@ class Eased {
     }
 }
 
+/** The scale everyone stands at: picture heights per character unit. */
+export class SharedScale {
+    private readonly scale = new Eased(SCALE_SECONDS);
+
+    /** `measured`: each person's scale this frame. Null until one is known. */
+    update(t: number, measured: readonly number[]): number | null {
+        if (!measured.length) return this.scale.current;
+        const sorted = [...measured].sort((a, b) => a - b);
+        const mid = sorted.length / 2;
+        return this.scale.update(t, sorted.length % 2 ? sorted[Math.floor(mid)]! : (sorted[mid - 1]! + sorted[mid]!) / 2);
+    }
+}
+
+/** A person's scale from their parts' area against their character's, posed at the origin. */
+export function measureScale(seen: readonly Vector2[], own: readonly Vector3[]): number | null {
+    const seenArea = polyArea(seen);
+    const ownArea = polyArea(own.map((pt) => new Vector2(pt.x, pt.y)));
+    return seenArea > MIN_AREA && ownArea > 0 ? Math.sqrt(seenArea / ownArea) : null;
+}
+
 /** Places one character over time. */
 export class CameraPlacer {
-    private readonly scale = new Eased(SCALE_SECONDS); // picture heights per character unit
     private readonly position = [new Eased(MOVE_SECONDS), new Eased(MOVE_SECONDS), new Eased(MOVE_SECONDS)] as const;
 
-    /** Where to stand, null until known. `seen`: the person's parts; `own`: the character's, posed at the origin. */
-    place(t: number, seen: readonly Vector2[], own: readonly Vector3[]): Vector3 | null {
-        const last = this.scale.current;
+    /** Where to stand at `scale`, null until known. `seen`: the person's parts; `own`: the character's, posed at the
+     *  origin; `hips`: indices of both hips in them, matched in place of the centroid when both are seen. */
+    place(t: number, seen: readonly Vector2[], own: readonly Vector3[], hips: readonly number[], scale: number): Vector3 | null {
         const [x, y, z] = this.position;
         if (seen.length) {
-            const flat = own.map((pt) => new Vector2(pt.x, pt.y));
-            const seenArea = polyArea(seen);
-            const ownArea = polyArea(flat);
-            const measured = seenArea > MIN_AREA && ownArea > 0 ? Math.sqrt(seenArea / ownArea) : last;
-            if (measured !== null) {
-                const scale = this.scale.update(t, measured);
-                const to = centroid(seen);
-                const from = centroid(flat);
-                const depth = own.reduce((sum, pt) => sum + pt.z, 0) / own.length;
-                x.update(t, to.x - scale * from.x);
-                y.update(t, to.y - scale * from.y);
-                z.update(t, -UNIT_DEPTH - scale * depth);
-            }
+            const anchor = hips.length === 2 ? hips : seen.map((_, i) => i);
+            const to = centroid(anchor.map((i) => seen[i]!.clone()));
+            const from = anchor.reduce((sum, i) => sum.add(own[i]!), new Vector3()).divideScalar(anchor.length);
+            x.update(t, to.x - scale * from.x);
+            y.update(t, to.y - scale * from.y);
+            z.update(t, -UNIT_DEPTH - scale * from.z);
         }
         // Scaling by s looks the same as standing 1/s times as far.
-        const scale = this.scale.current;
-        return scale === null ? null : new Vector3(x.current!, y.current!, z.current!).divideScalar(scale);
+        return x.current === null ? null : new Vector3(x.current, y.current!, z.current!).divideScalar(scale);
     }
 
     reset(): void {
-        this.scale.reset();
         this.position.forEach((eased) => eased.reset());
     }
 }

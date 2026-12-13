@@ -1,5 +1,6 @@
-// Video lab: tracks a video frame by frame, runs the live pipeline over it, and draws four panels per
-// frame (tracking, camera view, characters over the video, stage). Driven through `window.lab`.
+// Video lab: tracks a video frame by frame, runs the live pipeline over it, and draws two panels per
+// frame: tracking, and the characters seen from the video's camera, stacked for a wide video and side by side
+// for a tall one. Driven through `window.lab`.
 import {
     decodeCaptureLog,
     encodeCaptureLog,
@@ -13,11 +14,11 @@ import {
 } from '@/capture';
 import { BoneLengthEstimator } from '@/solver';
 import type { CaptureFrame } from '@/schema';
-import { AvatarView, loadCharacter, type Character } from '@/avatar';
+import { AvatarView, loadCharacter } from '@/avatar';
 import { FaceDriver } from '@/face';
 import { Retargeter } from '@/retarget';
 import { detectVideo, once, seek as seekVideo, type DetectOptions, type Tracked } from './detect';
-import { drawOverlay, drawPeople, drawSkeleton } from '../app/draw';
+import { drawOverlay, drawPeople } from '../app/draw';
 import { TrackSolver } from './solve';
 
 interface LabOptions {
@@ -27,8 +28,12 @@ interface LabOptions {
     model: Model;
     hands: boolean;
     face: boolean;
+    /** With no face, turn the head from the ears and nose. On unless false. */
+    head?: boolean;
     /** Most people to follow, each with their own character. */
     people?: number;
+    /** Each person's character file, by slot, repeating; the robot if none. */
+    characters?: string[];
     /** Find each person first, then pose them one at a time from a crop. */
     perPerson?: boolean;
     /** A `trackOnly` log of the same section, to redo everything after detection (no hands or face). */
@@ -54,24 +59,17 @@ interface LabResult {
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const video = element<HTMLVideoElement>('video');
 const overlay = element<HTMLCanvasElement>('overlay');
-const avatarCanvas = element<HTMLCanvasElement>('avatar');
 const matchedCanvas = element<HTMLCanvasElement>('matched');
-const front = element<HTMLCanvasElement>('front');
-const side = element<HTMLCanvasElement>('side');
 const out = element<HTMLCanvasElement>('out');
 const status = element('status');
 const say = (text: string) => (status.textContent = text);
 
-const view = new AvatarView(avatarCanvas);
-const matched = new AvatarView(matchedCanvas, { transparent: true });
-const robot = () => loadCharacter(new URL('characters/robot.glb', document.baseURI).href);
+const matched = new AvatarView(matchedCanvas, { transparent: true, ground: true });
+const ROBOT = new URL('characters/robot.glb', document.baseURI).href;
 const MAX_PEOPLE = 3;
 
 /** Slot 0 with nobody in it, for a frame rebuilt from a log. */
 const emptyMain = (t: number): PersonResult => ({ slot: 0, fresh: false, rawFrame: { t }, capFrame: undefined as never });
-const characterReady = robot();
-// One more robot per person for the camera view, since a model can only be in one scene.
-const crowdReady = Promise.all(Array.from({ length: MAX_PEOPLE }, robot));
 
 /** One followed person: their own solver, retargeter and face, rebuilt when someone new takes the slot. */
 interface Person {
@@ -89,36 +87,33 @@ function label(context: CanvasRenderingContext2D, text: string, x: number, y: nu
     context.fillText(text, x + 8, y + 17);
 }
 
-function compose(): void {
+/** Each panel's size, and where the second one goes. */
+interface Layout {
+    width: number;
+    height: number;
+    x: number;
+    y: number;
+}
+
+function layOut(videoWidth: number, videoHeight: number): Layout {
+    const even = (value: number) => 2 * Math.round(value / 2);
+    if (videoHeight > videoWidth) {
+        const width = even((1080 * videoWidth) / videoHeight);
+        return { width, height: 1080, x: width, y: 0 };
+    }
+    const height = even((960 * videoHeight) / videoWidth);
+    return { width: 960, height, x: 0, y: height };
+}
+
+function compose({ width, height, x, y }: Layout): void {
     const context = out.getContext('2d')!;
-    context.fillStyle = '#000';
-    context.fillRect(0, 0, out.width, out.height);
-    // Top left: the video with tracking. Top right: the characters seen from the video's camera.
-    context.drawImage(video, 0, 0, 960, 540);
-    context.drawImage(overlay, 0, 0, 960, 540);
+    context.drawImage(video, 0, 0, width, height);
+    context.drawImage(overlay, 0, 0, width, height);
     context.fillStyle = '#eef0ee';
-    context.fillRect(960, 0, 960, 540);
-    context.drawImage(matchedCanvas, 960, 0, 960, 540);
-    // Bottom left: the same characters over the dimmed video, to check they land on the people.
-    context.globalAlpha = 0.45;
-    context.drawImage(video, 0, 540, 960, 540);
-    context.globalAlpha = 1;
-    context.drawImage(matchedCanvas, 0, 540, 960, 540);
-    // Bottom right: the main person on the stage, and their solved skeleton.
-    context.drawImage(avatarCanvas, 960, 540, 480, 540);
-    context.fillStyle = '#fff';
-    context.fillRect(1440, 540, 480, 540);
-    context.drawImage(front, 1440, 540);
-    context.drawImage(side, 1440, 810);
-    context.fillStyle = '#18201d';
-    context.font = '14px system-ui, sans-serif';
-    context.fillText('Main person, solved skeleton: front', 1450, 560);
-    context.fillText('Side', 1450, 830);
-    context.fillText('green observed · blue held · orange inferred', 1450, 1068);
-    label(context, 'Tracking · grey: people seen, not followed', 0, 516);
-    label(context, "Every followed person, seen from the video's camera", 960, 516);
-    label(context, 'The same, over the video', 0, 1056);
-    label(context, 'Main person on the stage', 960, 1056);
+    context.fillRect(x, y, width, height);
+    context.drawImage(matchedCanvas, x, y, width, height);
+    label(context, 'Tracking · grey: people seen, not followed', 0, height - 24);
+    label(context, "Every followed person, seen from the video's camera", x, y + height - 24);
 }
 
 async function run(options: LabOptions): Promise<LabResult> {
@@ -126,22 +121,25 @@ async function run(options: LabOptions): Promise<LabResult> {
     if (!video.src) throw new Error('Choose a video first');
     if (video.readyState < 1) await once(video, 'loadedmetadata');
     const { videoWidth: width, videoHeight: height } = video;
-    overlay.width = 960;
-    overlay.height = Math.round((960 * height) / width);
+    const layout = layOut(width, height);
+    overlay.width = layout.width;
+    overlay.height = layout.height;
+    matchedCanvas.style.width = `${layout.width}px`;
+    matchedCanvas.style.height = `${layout.height}px`;
+    out.width = layout.x + layout.width;
+    out.height = layout.y + layout.height;
 
-    const character = await characterReady;
-    const crowd: Character[] = await crowdReady;
+    // One character per person.
+    const urls = options.characters?.length ? options.characters : [ROBOT];
+    const crowd = await Promise.all(Array.from({ length: MAX_PEOPLE }, (_, slot) => loadCharacter(urls[slot % urls.length]!)));
     const skeletons = new BoneLengthEstimator().skeletons();
     const aspect = width / height;
-    const newPerson = (): Person => {
-        const retargeter = new Retargeter(character.rig, skeletons.body);
-        return { retargeter, driver: new FaceDriver(), solver: new TrackSolver(skeletons, aspect) };
+    for (const one of crowd) one.facing = new Retargeter(one.rig, skeletons.body).facing;
+    const newPerson = (slot: number): Person => {
+        const retargeter = new Retargeter(crowd[slot]!.rig, skeletons.body);
+        return { retargeter, driver: new FaceDriver(), solver: new TrackSolver(skeletons, aspect, options.head) };
     };
-    const facing = new Retargeter(character.rig, skeletons.body).facing;
-    character.facing = facing;
-    for (const one of crowd) one.facing = facing;
-    view.show([character], facing);
-    matched.show(crowd, facing);
+    matched.show(crowd);
     matched.setMode('camera', aspect);
     const frames: LogFrame[] = [];
     const count = Math.floor(options.length * options.fps);
@@ -192,9 +190,10 @@ async function run(options: LabOptions): Promise<LabResult> {
             const bodies = result.candidates ?? [];
             const { t } = result.people[0]!.rawFrame;
             const mine = tracker.assign(t, bodies.map((body) => body.image));
-            const seen = mine.flatMap(({ slotId: slot, bodyId, fresh }) => {
+            // A followed person with no body this frame gets an empty frame, so their character holds, as the worker does.
+            const seen = mine.map(({ slotId: slot, bodyId, fresh }) => {
                 const body = bodies[bodyId];
-                return body ? [{ slot, fresh, rawFrame: { t, pose: { image: body.image, world: body.world } }, capFrame: undefined as never }] : [];
+                return { slot, fresh, rawFrame: body ? { t, pose: body } : { t }, capFrame: undefined as never };
             });
             result.people = seen[0]?.slot === 0 ? seen : [emptyMain(t), ...seen];
             const followed = new Set(mine.map((a) => a.bodyId));
@@ -222,7 +221,7 @@ async function run(options: LabOptions): Promise<LabResult> {
                 return;
             }
             let person = people[slot];
-            if (!person || found.fresh) person = people[slot] = newPerson();
+            if (!person || found.fresh) person = people[slot] = newPerson(slot);
             const { rawFrame: raw } = found;
             const { capture: frame, motion } = person.solver.step(raw, options.limit);
             bodies.push({ slot, frame, ...(raw.pose && { image: raw.pose.image }) });
@@ -237,28 +236,19 @@ async function run(options: LabOptions): Promise<LabResult> {
             const expression = person.driver.update(t, frame.face);
             crowd[slot]!.apply(retargeted);
             crowd[slot]!.applyFace(expression);
-            matched.place(slot, person.solver.place(frame));
-            if (slot !== 0) return;
+            if (frame.body) matched.place(slot, person.solver.place(frame)); // a detector blink keeps the last place
             // What a user does with the Recentre button once they're in place.
-            if (!centred && motion.body.rootPos.some((value) => value !== 0)) {
+            if (slot === 0 && !centred && motion.body.rootPos.some((value) => value !== 0)) {
                 person.retargeter.recentre();
                 centred = true;
             }
-            character.apply(retargeted);
-            character.applyFace(expression);
-            drawSkeleton(front, skeletons.body, motion, 0);
-            drawSkeleton(side, skeletons.body, motion, 2);
         });
-        // Nobody to show: hide the character rather than freeze it.
-        character.model.visible = !!people[0];
         if (!people[0]) {
             frames.push({
                 ...result.people[0]!.rawFrame,
                 perf: { ...result.timings, latency: result.timings.total },
                 ...(result.candidates && { cands: result.candidates }),
             });
-            front.getContext('2d')!.clearRect(0, 0, front.width, front.height);
-            side.getContext('2d')!.clearRect(0, 0, side.width, side.height);
         }
 
         if (!drawn) continue;
@@ -268,9 +258,8 @@ async function run(options: LabOptions): Promise<LabResult> {
         const main = bodies.find(({ slot }) => slot === 0);
         drawOverlay(overlay, main?.frame.body, result.people[0]?.faceLandmarks, options.hands ? (allHands.length ? allHands : hands) : []);
         drawPeople(overlay, bodies, result.others);
-        view.render();
         matched.render();
-        compose();
+        compose(layout);
         if (options.onFrame) await options.onFrame(i - drawFrom, out.toDataURL('image/jpeg', 0.88));
         say(`Frame ${i + 1} of ${count} · ${delegate} · ${options.model}`);
     }

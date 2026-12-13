@@ -98,7 +98,7 @@ async function track(frame: Frame, t: number, id: number): Promise<void> {
     // A raw frame per seen person; slot 0 always has one.
     const raws = bySlot.map((a, slot): RawFrame | null => {
         const body = a && a.bodyId >= 0 ? found[a.bodyId] : undefined;
-        if (body) return { t, pose: { image: body.image, world: body.world } };
+        if (body) return { t, pose: body };
         return slot === 0 ? { t } : null;
     });
 

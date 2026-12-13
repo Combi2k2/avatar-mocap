@@ -7,6 +7,8 @@ import {
     type FaceFrame,
 } from '@/schema';
 import { Matrix4, Quaternion } from 'three';
+import { FacingCheck } from './facing';
+import { PoseCheck } from './validity';
 import {
     POSE_LANDMARK_COUNT,
     HAND_LANDMARK_COUNT,
@@ -49,6 +51,8 @@ const HAND_KEY = { left: 'leftHand', right: 'rightHand' } as const;
 /** Raw MediaPipe output to a CaptureFrame. Body and hands go through the same landmark tracking. */
 export class CapturePipeline {
     private readonly body = new LandmarkTracker<CaptureBody>(BODY_TRACKING);
+    private readonly check = new PoseCheck();
+    private readonly facing = new FacingCheck();
     private readonly hands = {
         left: new LandmarkTracker<CaptureHand>(HAND_TRACKING),
         right: new LandmarkTracker<CaptureHand>(HAND_TRACKING),
@@ -56,8 +60,8 @@ export class CapturePipeline {
 
     process(raw: RawFrame): CaptureFrame {
         const frame: CaptureFrame = { t: raw.t };
-        if (raw.pose) {
-            const { image, world } = raw.pose;
+        if (raw.pose && this.check.accept(raw.t, raw.pose.world, raw.pose.score)) {
+            const { image, world } = this.facing.read(raw.t, raw.pose);
             const visibility = Float32Array.from({ length: POSE_LANDMARK_COUNT }, (_, i) => image[i * 4 + 3]!);
             frame.body = this.body.process(raw.t, world, image, 4, visibility);
         }

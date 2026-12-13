@@ -11,8 +11,6 @@
       input[type='number'] { width: 6em; }
       #out { max-width: 100%; display: block; background: #000; }
       .work { position: absolute; left: -10000px; top: 0; }
-      #avatar { width: 480px; height: 540px; }
-      #matched { width: 960px; height: 540px; }
     </style>
   </head>
   <body>
@@ -31,14 +29,11 @@
       <button id="run" type="button">Run</button>
     </div>
     <p id="status" role="status">Choose a video</p>
-    <canvas id="out" width="1920" height="1080"></canvas>
+    <canvas id="out" width="960" height="1080"></canvas>
     <div class="work">
       <video id="video" muted playsinline></video>
       <canvas id="overlay"></canvas>
-      <canvas id="avatar"></canvas>
       <canvas id="matched"></canvas>
-      <canvas id="front" width="480" height="270"></canvas>
-      <canvas id="side" width="480" height="270"></canvas>
     </div>
     <script type="module" src="/lab/lab.ts"></script>
   </body>

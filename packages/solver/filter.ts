@@ -19,10 +19,10 @@ export const DEFAULT_FILTER: FilterOptions = {
     minCutoff:   1,
     beta:        1,
     speedCutoff: 1,
-    minWeight:   0.1,
+    minWeight:   0.5,
     gapSeconds:  0.5,
-    gateAngle:   (30 * Math.PI) / 180,
-    gateSeconds: 0.25,
+    gateAngle:   (60 * Math.PI) / 180,
+    gateSeconds: 0.1,
 };
 
 /** Share of the way to a sample for a low-pass at `cutoff` Hz. */

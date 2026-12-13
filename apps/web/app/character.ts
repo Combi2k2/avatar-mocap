@@ -70,7 +70,7 @@ export function recentre(): void {
 function showCharacters(): void {
     const main = people[0];
     if (!main) return;
-    view.show(people.map(({ character }) => character), main.character.facing);
+    view.show(people.map(({ character }) => character));
     if (viewMode.value === 'camera' && main.retargeter) view.setMode('camera', aspect());
     else view.setMode('stage');
 }

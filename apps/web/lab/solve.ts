@@ -9,9 +9,9 @@ export class TrackSolver {
     readonly solver: BodySolver;
     readonly limiter = new MotionLimiter();
 
-    constructor(skeletons: Skeletons, aspect: number) {
+    constructor(skeletons: Skeletons, aspect: number, head = true) {
         this.pipeline = new CapturePipeline();
-        this.solver = new BodySolver(skeletons, { imageAspect: aspect });
+        this.solver = new BodySolver(skeletons, { imageAspect: aspect, head });
     }
 
     /** One frame: filtered capture, solved motion, and that motion limited (unless `limit` is false). */

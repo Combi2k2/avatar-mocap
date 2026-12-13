@@ -18,11 +18,11 @@ interface LimitOptions {
 }
 
 const DEG = Math.PI / 180;
-/** Measured on two dancers: faster is mostly the solve flipping. */
+/** Loose enough for sudden dance moves; faster is mostly the solve flipping. */
 const DEFAULT_LIMIT: LimitOptions = {
-    swing: [540 * DEG, 1440 * DEG, 2160 * DEG],
-    twist: 360 * DEG,
-    accel: 10
+    swing: [540 * DEG, 2880 * DEG, 4320 * DEG],  // the trunk kept slow
+    twist: 720 * DEG,
+    accel: 30
 };
 
 const TRUNK: ReadonlySet<JointName> = new Set(['pelvis', 'spine1', 'spine2', 'spine3', 'neck', 'head', 'left_collar', 'right_collar']);

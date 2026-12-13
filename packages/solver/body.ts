@@ -27,6 +27,7 @@ import {
     estimatePelvis,
     HINGES,
     measureChest,
+    FlatFoot,
     measureFoot,
     measureHand,
     measurePelvis,
@@ -41,6 +42,8 @@ const RELAX_SECONDS = 1;           // then fades to its fallback
 const RETURN_SECONDS = 0.1;        // a found joint fades back in at least this long
 const RETURN_SPEED = 12;           // and at most this fast, rad/s
 const PELVIS_SPEED = 4 * Math.PI;  // rad/s; faster is a front/back mix-up
+const HEAD_REACH = Math.PI / 4;    // a head without a face turns at most this far from the neck
+const HEAD_EASE = 0.3;             // and eases toward its estimate, as ears and nose are noisy
 
 const degrees = (value: number) => (value * Math.PI) / 180;
 
@@ -79,6 +82,7 @@ interface JointTrack {
 
 interface BodySolverOptions {
     imageAspect?: number;       // camera image width / height
+    head?: boolean;             // with no face, turn the head from the ears and nose; on unless false
     tracker?: JointTracker;
     filter?: FilterOptions;     // smoothing of the output
 }
@@ -88,6 +92,8 @@ export class BodySolver {
     private readonly tracker: JointTracker;
     private readonly root: RootEstimator;
     private readonly filter: MotionFilter;
+    private readonly head: boolean;
+    private readonly flatFoot = new FlatFoot();   // how this person's flat foot reads
     private readonly local = Array.from({ length: JOINT_COUNT }, () => new Quaternion());
     private readonly world = Array.from({ length: JOINT_COUNT }, () => new Quaternion());
     private readonly tracks: JointTrack[] = Array.from({ length: JOINT_COUNT }, () => ({
@@ -102,6 +108,7 @@ export class BodySolver {
     constructor(private readonly skeletons: Skeletons, options: BodySolverOptions = {}) {
         this.tracker = options.tracker ?? new JointTracker();
         this.root = new RootEstimator(options.imageAspect ?? 16 / 9);
+        this.head = options.head ?? true;
         this.filter = new MotionFilter(options.filter ?? DEFAULT_FILTER);
     }
 
@@ -245,8 +252,8 @@ export class BodySolver {
             case 'spine3':      return chest && known(chest);
             case 'left_wrist':  return known(measureHand(body, 'left', basis));
             case 'right_wrist': return known(measureHand(body, 'right', basis));
-            case 'left_ankle':  return known(measureFoot(body, 'left', basis));
-            case 'right_ankle': return known(measureFoot(body, 'right', basis));
+            case 'left_ankle':  return known(measureFoot(body, 'left', basis, this.flatFoot));
+            case 'right_ankle': return known(measureFoot(body, 'right', basis, this.flatFoot));
         }
         return aimJoint(name, basis, parentRot, body, (other) => trust[JOINT_INDEX[other]] === 1);
     }
@@ -260,11 +267,16 @@ export class BodySolver {
         chest: Quaternion | null,
     ): Quaternion {
         const toLocal = (world: Quaternion) => parentRot.clone().invert().multiply(world);
-        if (name === 'pelvis' && chest) return estimatePelvis(chest);
+        if (name === 'pelvis') return chest ? estimatePelvis(chest) : yawOf(this.local[joint]!); // a lost body stands up where it faces
         if (name === 'spine3' && chest) return toLocal(chest);
         if (name === 'spine1' && chest) return toLocal(this.world[0]!.clone().slerp(chest, 1 / 3));
         if (name === 'spine2' && chest) return toLocal(this.world[0]!.clone().slerp(chest, 2 / 3));
-        if (name === 'head' && body) return toLocal(estimateHead(body, this.world[joint]!));
+        if (name === 'head' && body && this.head) {
+            const last = this.world[joint]!;
+            const local = toLocal(last.clone().slerp(estimateHead(body, last), HEAD_EASE));
+            const angle = 2 * Math.acos(Math.min(1, Math.abs(local.w)));
+            return angle > HEAD_REACH ? new Quaternion().slerp(local, HEAD_REACH / angle) : local;
+        }
         // Hidden legs hang straight down, following only the hips' turn.
         if (name === 'left_hip' || name === 'right_hip') return toLocal(yawOf(parentRot).multiply(IDLE_POSE[joint]!));
         return IDLE_POSE[joint]!;

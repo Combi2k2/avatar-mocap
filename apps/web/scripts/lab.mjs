@@ -2,7 +2,9 @@
 // a capture log. Needs ffmpeg.
 //
 //   node scripts/lab.mjs <video> --start 165 --length 30 --out <folder> [--name clip]
-//        [--fps 24] [--model heavy] [--people 3] [--per-person] [--no-hands] [--no-face] [--headed]
+//        [--fps 24] [--model heavy] [--people 3] [--character a.glb --character b.vrm]
+//        [--per-person] [--no-hands] [--no-face] [--no-head] [--headed]
+// --character: each person's character, in order, repeating; the robot if none.
 // --per-person: a person detector finds each person and the pose model looks at one at a time.
 // Better with several people or hard light, and slower.
 // --track-only: stop after tracking and write only the log, which holds every detected body.
@@ -23,10 +25,12 @@ const { values, positionals } = parseArgs({
         fps: { type: 'string', default: '24' },
         model: { type: 'string', default: 'heavy' },
         people: { type: 'string', default: '3' },
+        character: { type: 'string', multiple: true, default: [] },
         out: { type: 'string', default: 'lab-output' },
         name: { type: 'string' },
         'no-hands': { type: 'boolean', default: false },
         'no-face': { type: 'boolean', default: false },
+        'no-head': { type: 'boolean', default: false },
         headed: { type: 'boolean', default: false },
         'skip-build': { type: 'boolean', default: false },
         'per-person': { type: 'boolean', default: false },
@@ -52,6 +56,7 @@ const options = {
     model: values.model,
     hands: !values['no-hands'],
     face: !values['no-face'],
+    head: !values['no-head'],
     people: Number(values.people),
     perPerson: values['per-person'],
     trackOnly: values['track-only'],
@@ -60,6 +65,8 @@ const options = {
     ...(values['draw-from'] && { drawFrom: Number(values['draw-from']) }),
     ...(values['draw-length'] && { drawLength: Number(values['draw-length']) }),
 };
+const characters = values.character.map((file) => resolve(file));
+options.characters = characters.map((_, i) => `/lab-character/${i}`);
 const drawFrom = options.drawFrom ?? 0;
 const drawLength = options.drawLength ?? options.length - drawFrom;
 
@@ -78,6 +85,7 @@ try {
         writeFileSync(file, Buffer.from(jpeg.slice(jpeg.indexOf(',') + 1), 'base64'));
         if (index % 48 === 0) console.log(`${name}: frame ${index}`);
     });
+    await page.route('**/lab-character/*', (route) => route.fulfill({ path: characters[Number(route.request().url().split('/').pop())] }));
     await page.goto('http://localhost:4180/lab.html');
     await page.locator('#file').setInputFiles(video);
     const result = await page.evaluate(
