@@ -3,14 +3,20 @@
 Drive a 3D character with your body, live from a webcam or from a video file, in the browser.
 Tracking (MediaPipe) runs on your machine; nothing is uploaded.
 
-[![Demo: a dance duet and a webcam recording, each retargeted to two characters](assets/demo.jpg)](assets/demo.mp4)
+<video src="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/dance.mp4" poster="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/dance.jpg" controls width="100%"><a href="assets/dance.mp4">Dance demo</a></video>
 
-**[Watch the demo (26 s)](assets/demo.mp4).** Top: a dance duet, with the poses from RTMW3D lifted to 3D by
-MotionBERT, on a floor grid with shadows to show depth. Bottom: a webcam recording through the live pipeline,
-with its body, hand and face tracking, driving two characters. `apps/web/lab/demo.sh` makes it.
+**Dance (26 s).** A dance duet, with the poses from RTMW3D lifted to 3D by MotionBERT, on a
+floor grid with shadows to show depth.
+
+<video src="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/webcam.mp4" poster="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/webcam.jpg" controls muted width="100%"><a href="assets/webcam.mp4">Webcam demo</a></video>
+
+**Webcam (26 s).** A webcam recording through the live pipeline, with its body, hand and
+face tracking, driving two characters.
+
+`apps/web/lab/demo.sh` makes both.
 
 Credits: dance video by [@berti_lle](https://www.tiktok.com/@berti_lle/video/7715779677972991265) on TikTok, used
-with credit for this non-commercial demo. Rakan, Xayah and Tristana are from League of Legends: this demo was
+with credit for this non-commercial demo. Rakan, Xayah and Tristana are from League of Legends: these demos were
 created under Riot Games' "Legal Jibber Jabber" policy using assets owned by Riot Games; Riot Games does not
 endorse or sponsor this project. Their models are not included here. `assets/basemale.vrm` is VRoid Project's
 Base_Male, CC0.
@@ -51,6 +57,6 @@ Uploaded characters and videos stay in your browser tab.
   `--character` gives each person a model, in order, repeating; without it everyone is the robot.
   Other options: `--fps 24`, `--model lite|full|heavy`, `--no-hands`, `--no-face`, `--no-limit` (skip the joint speed limit).
   The MP4 and a capture log of the section land in `--out`.
-- `apps/web/lab/demo.sh` makes the demo above from two videos and four characters; see its header for the
+- `apps/web/lab/demo.sh` makes the two demos above from two videos and four characters; see its header for the
   Python setup that `extract.py` (RTMW3D) and `lift.py` (MotionBERT) need.
 - Code is in `packages/` (capture, solver, retarget, avatar, face, schema) and the page in `apps/web/`.

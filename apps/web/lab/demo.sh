@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Makes the README demo: a dance duet retargeted to two characters, above a webcam recording
-# (with its body, hand and face overlay) retargeted to two more, side by side. All 26 s.
+# Makes the README demos, 26 s each: dance.mp4, a dance duet retargeted to two characters, and
+# webcam.mp4, a webcam recording (with its body, hand and face overlay) retargeted to two more.
 #
 # Usage: apps/web/lab/demo.sh DUET_VIDEO SELF_VIDEO DUET_A DUET_B SELF_A SELF_B OUT_DIR
 #   DUET_VIDEO   a tall (9:16) video of two dancers
@@ -27,13 +27,16 @@ npm run lab -- "$duet" --start 0 --length $length --fps 30 --people 2 --no-face 
 npm run lab -- "$self" --start 0 --length $length --fps 30 --people 1 --character "$5" --out "$out" --name selfa
 npm run lab -- "$self" --start 0 --length $length --fps 30 --people 1 --character "$6" --out "$out" --name selfb
 
-# Top: the duet's band around the dancers, video and characters side by side. Bottom: the recording
-# with its overlay, then each character. The crops fit the lab's layouts for these two videos.
-ffmpeg -loglevel error -y -i "$out/duet.mp4" -i "$out/selfa.mp4" -i "$out/selfb.mp4" -filter_complex "\
-[0:v]crop=608:480:0:356[v];[0:v]crop=608:480:608:356[c];[v][c]hstack,scale=1824:720,setsar=1[top];\
-[1:v]crop=960:656:0:0,scale=608:416,setsar=1[me];\
-[1:v]crop=960:656:0:656,scale=608:416,setsar=1[a];\
-[2:v]crop=960:656:0:656,scale=608:416,setsar=1[b];\
-[me][a][b]hstack=3[bottom];[top][bottom]vstack" \
-    -map "0:a?" -t $length -c:v libx264 -crf 26 -preset slow -pix_fmt yuv420p -c:a aac -movflags +faststart "$out/demo.mp4"
-echo "$out/demo.mp4"
+# The duet: its band around the dancers, video and characters side by side.
+ffmpeg -loglevel error -y -i "$out/duet.mp4" -filter_complex "\
+[0:v]crop=608:480:0:356[v];[0:v]crop=608:480:608:356[c];[v][c]hstack,scale=1824:720,setsar=1" \
+    -map "0:a?" -t $length -c:v libx264 -crf 22 -preset slow -pix_fmt yuv420p -c:a aac -movflags +faststart "$out/dance.mp4"
+
+# The recording with its overlay, then each character. The crops fit the lab's layout for these videos.
+ffmpeg -loglevel error -y -i "$out/selfa.mp4" -i "$out/selfb.mp4" -filter_complex "\
+[0:v]crop=960:656:0:0,scale=608:416,setsar=1[me];\
+[0:v]crop=960:656:0:656,scale=608:416,setsar=1[a];\
+[1:v]crop=960:656:0:656,scale=608:416,setsar=1[b];\
+[me][a][b]hstack=3" \
+    -an -t $length -c:v libx264 -crf 22 -preset slow -pix_fmt yuv420p -movflags +faststart "$out/webcam.mp4"
+echo "$out/dance.mp4" "$out/webcam.mp4"
