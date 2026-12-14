@@ -3,12 +3,12 @@
 Drive a 3D character with your body, live from a webcam or from a video file, in the browser.
 Tracking (MediaPipe) runs on your machine; nothing is uploaded.
 
-<video src="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/dance.mp4" poster="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/dance.jpg" controls width="100%"><a href="assets/dance.mp4">Dance demo</a></video>
+https://github.com/user-attachments/assets/3c036227-ce36-4036-98b5-ee9bdd41af99
 
 **Dance (26 s).** A dance duet, with the poses from RTMW3D lifted to 3D by MotionBERT, on a
 floor grid with shadows to show depth.
 
-<video src="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/webcam.mp4" poster="https://github.com/Combi2k2/avatar-mocap/raw/main/assets/webcam.jpg" controls muted width="100%"><a href="assets/webcam.mp4">Webcam demo</a></video>
+https://github.com/user-attachments/assets/c30102b7-c349-4d12-b11e-3572f115e98f
 
 **Webcam (26 s).** A webcam recording through the live pipeline, with its body, hand and
 face tracking, driving two characters.
