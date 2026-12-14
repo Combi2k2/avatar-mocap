@@ -1,7 +1,6 @@
 // Draws the characters on a canvas.
 import type { Character } from './character';
-import { Ground, type Standing } from './ground';
-import { CAMERA_FOV, CameraPlacer, measureScale, SharedScale, sightTurn, type PlaceFrame, type PlacePart } from './place';
+import { CAMERA_FOV, CameraPlacer, sightTurn, type PlaceFrame, type PlacePart } from './place';
 import {
     Box3,
     Color,
@@ -48,18 +47,14 @@ export class AvatarView {
     private readonly scene = new Scene();
     private readonly camera = new PerspectiveCamera(STAGE_FOV);
     private readonly pan = new Vector3();
-    private readonly scale = new SharedScale(); // everyone's depth in the camera view
     private actors: Actor[] = [];
     private stage: Stage | null = null;
     private grid: GridHelper | null = null;
     private mode: 'stage' | 'camera' = 'stage';
     private videoAspect = 16 / 9;
-    private readonly ground: Ground | null;
 
-    /** `transparent`: for drawing over a video. `ground`: a grid and shadows in the camera view, to show depth. */
-    constructor(private readonly canvas: HTMLCanvasElement, { transparent = false, ground = false } = {}) {
-        this.ground = ground ? new Ground() : null;
-        if (this.ground) this.scene.add(this.ground.group);
+    /** `transparent`: for drawing over a video. */
+    constructor(private readonly canvas: HTMLCanvasElement, { transparent = false } = {}) {
         this.renderer = new WebGLRenderer({ canvas, antialias: true, alpha: transparent, preserveDrawingBuffer: transparent });
         if (!transparent) this.scene.background = new Color('#eef0ee');
         const sun = new DirectionalLight('#ffffff', 2);
@@ -141,7 +136,6 @@ export class AvatarView {
         if (this.mode === 'camera') this.arrangeForCamera();
         else this.arrangeForStage();
         if (this.grid) this.grid.visible = this.mode === 'stage';
-        if (this.ground && this.mode !== 'camera') this.ground.group.visible = false;
         this.camera.updateProjectionMatrix();
         if (width && height) this.renderer.render(this.scene, this.camera);
     }
@@ -181,12 +175,11 @@ export class AvatarView {
         this.camera.lookAt(0, 0, -1);
 
         // Each person's parts against their character's, turned to face as seen and posed at the origin.
-        const shown = this.actors.flatMap((actor) => {
-            const { holder, facing, parts, placer, place } = actor;
+        for (const { holder, facing, parts, placer, place } of this.actors) {
             holder.visible = false;
             if (!place) {
                 placer.reset();
-                return [];
+                continue;
             }
             const shared = place.pts.filter(({ part }) => parts.has(part));
             const seen = shared.map(({ pos }) => new Vector2((pos.x - 0.5) * this.videoAspect, 0.5 - pos.y));
@@ -195,22 +188,10 @@ export class AvatarView {
             holder.updateMatrixWorld(true);
             const own = shared.map(({ part }) => parts.get(part)!.getWorldPosition(new Vector3()));
             const hips = ['left_hip', 'right_hip'].map((hip) => shared.findIndex(({ part }) => part === hip)).filter((i) => i >= 0);
-            return [{ actor, seen, own, hips, t: place.t }];
-        });
-        const t = Math.max(...shown.map((one) => one.t));
-        const scale = this.scale.update(t, shown.flatMap(({ seen, own }) => measureScale(seen, own) ?? []));
-        const standing: Standing[] = [];
-        if (scale !== null) for (const { actor, seen, own, hips } of shown) {
-            const placed = actor.placer.place(actor.place!.t, seen, own, hips, scale);
+            const placed = placer.place(place.t, seen, own, hips);
             if (!placed) continue;
-            actor.holder.position.copy(placed);
-            actor.holder.visible = true;
-            actor.holder.updateMatrixWorld(true);
-            const at = (part: PlacePart) => actor.parts.get(part)?.getWorldPosition(new Vector3());
-            const [pelvis, hip, knee, ankle, other] = (['pelvis', 'left_hip', 'left_knee', 'left_ankle', 'right_ankle'] as const).map(at);
-            const toes = (['left_foot', 'right_foot'] as const).flatMap((part) => at(part) ?? []);
-            if (pelvis && hip && knee && ankle && other) standing.push({ hips: pelvis, ankles: [ankle, other], toes, leg: hip.distanceTo(knee) + knee.distanceTo(ankle) });
+            holder.position.copy(placed);
+            holder.visible = true;
         }
-        this.ground?.update(standing);
     }
 }

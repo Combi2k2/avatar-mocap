@@ -46,7 +46,7 @@ Uploaded characters and videos stay in your browser tab.
 
 - `npm run typecheck` checks the types.
 - `npm run lab` renders a video through the same pipeline as the page, into an MP4 with two panels: the tracking
-  over the video, and the characters as the camera saw them, on a floor grid (needs ffmpeg):
+  over the video, and the characters as the camera saw them (needs ffmpeg):
 
   ```sh
   npm run lab -- /full/path/to/video.mp4 --start 8 --length 73 --people 2 \

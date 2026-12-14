@@ -64,7 +64,7 @@ const out = element<HTMLCanvasElement>('out');
 const status = element('status');
 const say = (text: string) => (status.textContent = text);
 
-const matched = new AvatarView(matchedCanvas, { transparent: true, ground: true });
+const matched = new AvatarView(matchedCanvas, { transparent: true });
 const ROBOT = new URL('characters/robot.glb', document.baseURI).href;
 const MAX_PEOPLE = 3;
 
