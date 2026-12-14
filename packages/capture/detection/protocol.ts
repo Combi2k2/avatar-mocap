@@ -30,6 +30,7 @@ export interface TrackingConfig {
     handsEvery: number;         // likewise for hands
     people?: number;            // most people followed; slot 0 is the main, recorded one
     perPerson?: boolean;        // pose each person from a crop: better in crowds and hard light, slower
+    steady?: boolean;           // the steadier people tracker (motion prediction, ghost and bystander filters); on unless false
     logCandidates?: boolean;    // send every detected body, for the lab's log
 }
 

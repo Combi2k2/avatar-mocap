@@ -35,6 +35,7 @@ const half = element<HTMLSelectElement>('half');
 const model = element<HTMLSelectElement>('model');
 const face = element<HTMLInputElement>('face');
 const hands = element<HTMLInputElement>('hands');
+const steady = element<HTMLInputElement>('steady');
 const mirror = element<HTMLInputElement>('mirror');
 const peopleCount = element<HTMLSelectElement>('people');
 const framing = element<HTMLSelectElement>('framing');
@@ -70,7 +71,7 @@ function chosenModel(): Model {
 }
 
 function currentConfig(): TrackingConfig {
-    return { ...DEFAULT_TRACKING, model: poseModel, face: face.checked, hands: hands.checked, people: Number(peopleCount.value) };
+    return { ...DEFAULT_TRACKING, model: poseModel, face: face.checked, hands: hands.checked, people: Number(peopleCount.value), steady: steady.checked };
 }
 
 function showCalibration(): void {
@@ -230,7 +231,7 @@ videoFile.addEventListener('change', () => {
     if (app.tracker) stopTracking('Stopped');
 });
 
-for (const control of [face, hands]) control.addEventListener('change', () => app.tracker?.configure(currentConfig()));
+for (const control of [face, hands, steady]) control.addEventListener('change', () => app.tracker?.configure(currentConfig()));
 model.addEventListener('change', () => {
     poseModel = chosenModel();
     selector = model.value === 'auto' && app.tracker ? new ModelSelector(poseModel, performance.now() / 1000) : null;

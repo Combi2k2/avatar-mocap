@@ -36,6 +36,8 @@ interface LabOptions {
     characters?: string[];
     /** Find each person first, then pose them one at a time from a crop. */
     perPerson?: boolean;
+    /** The steadier people tracker (see `PeopleTracker`). On unless false. */
+    steady?: boolean;
     /** A `trackOnly` log of the same section, to redo everything after detection (no hands or face). */
     log?: string;
     /** Draw only this part, seconds into the section; the rest is still solved. */
@@ -158,7 +160,7 @@ async function run(options: LabOptions): Promise<LabResult> {
             results.push({ type: 'result', id: 0, people: [emptyMain(t)], timings: perf, candidates: cands ?? [] });
         }
     } else {
-        const detected = await detectVideo(video, { start: options.start, length: options.length, fps: options.fps }, { model: options.model, hands: options.hands, face: options.face, people: options.people ?? MAX_PEOPLE, ...(options.perPerson && { perPerson: true }) } satisfies DetectOptions, (done, total, used) => say(`Tracking frame ${done} of ${total} · ${used} · ${options.model}`));
+        const detected = await detectVideo(video, { start: options.start, length: options.length, fps: options.fps }, { model: options.model, hands: options.hands, face: options.face, people: options.people ?? MAX_PEOPLE, ...(options.perPerson && { perPerson: true }), steady: options.steady !== false } satisfies DetectOptions, (done, total, used) => say(`Tracking frame ${done} of ${total} · ${used} · ${options.model}`));
         results.push(...detected.results);
         delegate = detected.delegate;
     }
@@ -186,6 +188,7 @@ async function run(options: LabOptions): Promise<LabResult> {
     const slots = Math.min(options.people ?? MAX_PEOPLE, MAX_PEOPLE);
     if (options.log) {
         const tracker = new PeopleTracker(slots);
+        tracker.setSteady(options.steady !== false);
         for (const result of results) {
             const bodies = result.candidates ?? [];
             const { t } = result.people[0]!.rawFrame;

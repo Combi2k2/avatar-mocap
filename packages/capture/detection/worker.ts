@@ -29,9 +29,14 @@ async function configure(next: TrackingConfig): Promise<void> {
     const { config: used, rebuilt } = await models.apply(config, next);
     if (used.model !== next.model) scope.postMessage({ type: 'model', model: used.model });
     config = used;
-    if (!rebuilt) return;
+    const steady = config.steady !== false;
+    if (!rebuilt) {
+        tracker.setSteady(steady);
+        return;
+    }
     const slots = followCount(config);
     tracker   = new PeopleTracker(slots);
+    tracker.setSteady(steady);
     pipelines = Array.from({ length: slots }, () => new CapturePipeline());
     budget    = new DelegateBudget();
 }

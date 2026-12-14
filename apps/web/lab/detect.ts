@@ -16,6 +16,8 @@ export interface DetectOptions {
     face: boolean;
     /** Find each person first, then pose them one at a time from a crop. */
     perPerson?: boolean;
+    /** The steadier people tracker (see `PeopleTracker`). On unless false. */
+    steady?: boolean;
 }
 
 export type Tracked = Extract<FromWorker, { type: 'result' }>;
@@ -67,6 +69,7 @@ export async function startTracking(options: DetectOptions): Promise<{
             handsEvery: 1,
             people: options.people,
             ...(options.perPerson && { perPerson: true }),
+            steady: options.steady !== false,
             logCandidates: true,
         },
     });
