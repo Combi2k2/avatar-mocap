@@ -21,42 +21,124 @@ created under Riot Games' "Legal Jibber Jabber" policy using assets owned by Rio
 endorse or sponsor this project. Their models are not included here. `assets/basemale.vrm` is VRoid Project's
 Base_Male, CC0.
 
-## Run it
+There are two ways to use it:
 
-Needs Node 24 or newer.
+| | Web app | Offline tools |
+|---|---|---|
+| For | Live webcam, or a quick try on a video | The best quality on a recorded video |
+| Runs in | The browser | The terminal |
+| Result | Characters moving on screen | An MP4 file |
+| Tracking | MediaPipe | MediaPipe, or RTMW3D + MotionBERT |
+
+## Install
+
+Needs [Node](https://nodejs.org) 24 or newer.
 
 ```sh
 npm install
-npm run assets   # downloads the MediaPipe models and a test robot into apps/web/public
-npm run dev      # then open http://localhost:5173
+npm run assets   # downloads the MediaPipe models and a test robot
 ```
 
-## Use it
+## Web app
 
-1. Pick **Camera** or **Video file** under Source and press **Start** (allow camera access).
-2. Step back so your whole body is in view. A robot follows you.
-3. To use your own character, upload a `.glb` or `.vrm` with a humanoid skeleton under People.
-   If a joint is mapped wrong, fix it under **Bone mapping**.
-4. Under People, choose how many to follow (up to 3) and a character for each.
-   **Camera** view shows everyone as filmed; **Stage** view shows them in a row.
+```sh
+npm run dev
+```
 
-Uploaded characters and videos stay in your browser tab.
+Open http://localhost:5173, then:
 
-## For developers
+1. Pick **Camera** or **Video file** and press **Start**. Allow camera access if asked.
+2. Step back until your whole body is in view. A robot follows you.
 
-- `npm run typecheck` checks the types.
-- `npm run lab` renders a video through the same pipeline as the page, into an MP4 with two panels: the tracking
-  over the video, and the characters as the camera saw them (needs ffmpeg):
+**Change the character.** Under **People**, upload a `.glb` or `.vrm` file with a humanoid skeleton. You can follow up
+to 3 people, each with their own character. `assets/basemale.vrm` is there to try. If an arm or leg moves wrongly, fix it
+under **Bone mapping**.
 
-  ```sh
-  npm run lab -- /full/path/to/video.mp4 --start 8 --length 73 --people 2 \
-      --character /full/path/to/first.glb --character /full/path/to/second.vrm \
-      --out /full/path/to/folder --name my-clip
-  ```
+**Change the tracking model.** Under **Tracking options**, choose the **Pose model**:
 
-  `--character` gives each person a model, in order, repeating; without it everyone is the robot.
-  Other options: `--fps 24`, `--model lite|full|heavy`, `--no-hands`, `--no-face`, `--no-limit` (skip the joint speed limit).
-  The MP4 and a capture log of the section land in `--out`.
-- `apps/web/lab/demo.sh` makes the two demos above from two videos and four characters; see its header for the
-  Python setup that `extract.py` (RTMW3D) and `lift.py` (MotionBERT) need.
-- Code is in `packages/` (capture, solver, retarget, avatar, face, schema) and the page in `apps/web/`.
+| Model | Use it when |
+|---|---|
+| Lite | The computer is slow |
+| Full (default) | Most cases |
+| Heavy | You want the best accuracy and have a good GPU |
+| Auto | You want the app to pick |
+
+**Other options**, in the same place: turn **Face** or **Hands** off to go faster, and turn on **Remove camera motion** if
+the camera moves.
+
+Videos and characters stay in your browser tab.
+
+## Offline tools
+
+These turn a video file into an MP4 with the tracking and the characters. They also need
+[ffmpeg](https://ffmpeg.org) and a browser for the rendering:
+
+```sh
+npx playwright install chromium
+```
+
+They were made and tested on a Mac. Always give **full paths** to files.
+
+### With MediaPipe (simple)
+
+```sh
+npm run lab -- /full/path/video.mp4 --start 0 --length 10 --people 2 \
+    --character /full/path/first.glb --character /full/path/second.vrm \
+    --out /full/path/results --name my-clip
+```
+
+This writes `my-clip.mp4` in the `--out` folder. `--start` and `--length` are in seconds.
+
+| Option | What it does |
+|---|---|
+| `--character FILE` | Character for each person, in order. Without it, everyone is the robot |
+| `--model lite`, `full` or `heavy` | Pose model (default `heavy`) |
+| `--people 1`, `2` or `3` | How many people to follow (default 3) |
+| `--still` | Removes the camera's own motion |
+| `--no-hands`, `--no-face` | Skips hands or face |
+
+### With RTMW3D + MotionBERT (smoother 3D)
+
+Slower, and for the body only (no face or fingers). It needs Python 3.10 or newer.
+
+Set it up once, from this folder:
+
+```sh
+python3 -m venv .venv
+.venv/bin/pip install rtmlib torch scipy easydict pyyaml
+git clone https://github.com/Walter0807/MotionBERT motionbert
+curl -L --create-dirs \
+    -o motionbert/checkpoint/pose3d/FT_MB_lite_MB_ft_h36m_global_lite/best_epoch.bin \
+    https://huggingface.co/walterzhu/MotionBERT/resolve/main/checkpoint/pose3d/FT_MB_lite_MB_ft_h36m_global_lite/best_epoch.bin
+```
+
+The RTMW3D model downloads itself on the first run. Then, for each video:
+
+```sh
+export MOTIONBERT="$PWD/motionbert"
+
+# 1. Find the people: video, start, length, frames per second, output
+.venv/bin/python apps/web/lab/extract.py /full/path/video.mp4 0 10 30 poses.json
+
+# 2. Lift them to 3D
+.venv/bin/python apps/web/lab/lift.py poses.json poses3d.json
+
+# 3. Draw the characters
+npm run lab -- /full/path/video.mp4 --start 0 --length 10 --fps 30 --people 2 \
+    --no-face --no-hands --from-log "$PWD/poses3d.json" \
+    --character /full/path/first.glb --out /full/path/results --name my-clip
+```
+
+Use the same start, length and frames per second in steps 1 and 3.
+
+**Use another pose model.** Step 3 only reads the JSON file, so any model can replace steps 1 and 2 if it writes the same
+format: for each frame, the people found, each with MediaPipe's 33 landmarks in the image and in 3D. See the end of
+`apps/web/lab/extract.py`.
+
+`apps/web/lab/demo.sh` runs all of this to make the two demos above.
+
+## Code
+
+- `apps/web/`: the page, and the offline tools in `lab/`.
+- `packages/`: the pipeline (capture, solver, retarget, avatar, face, schema).
+- `npm run check` checks the types and runs the tests.
