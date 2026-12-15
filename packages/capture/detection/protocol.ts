@@ -1,6 +1,7 @@
 // Messages between the page and the detection worker.
 import type { CaptureFrame } from '@/schema';
 import type { RawFrame } from '../frame/pipeline';
+import type { CameraPose } from '../motion/camera';
 
 export type Model = 'lite' | 'full' | 'heavy';
 export type Device = 'GPU' | 'CPU';
@@ -31,6 +32,7 @@ export interface TrackingConfig {
     people?: number;            // most people followed; slot 0 is the main, recorded one
     perPerson?: boolean;        // pose each person from a crop: better in crowds and hard light, slower
     steady?: boolean;           // the steadier people tracker (motion prediction, ghost and bystander filters); on unless false
+    still?: boolean;            // follow the camera's own motion, to take it out; off unless true
     logCandidates?: boolean;    // send every detected body, for the lab's log
 }
 
@@ -67,6 +69,7 @@ export type FromWorker =
         type: 'result';
         id: number;
         people: PersonResult[];                 // in slot order; people[0] is slot 0
+        camera?: CameraPose;                    // with `still`
         others?: number[][];                    // bodies seen but not followed, 33 x 4; not logged
         candidates?: Candidate[];               // with `logCandidates`
         timings: Omit<Timings, 'latency'>;      // the page adds latency

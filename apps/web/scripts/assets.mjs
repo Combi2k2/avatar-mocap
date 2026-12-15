@@ -1,4 +1,4 @@
-// Puts MediaPipe's WASM and models, and a test character, in public/, so nothing loads remotely at runtime.
+// Puts MediaPipe's WASM and models, OpenCV, and a test character, in public/, so nothing loads remotely at runtime.
 // Models are checked against pinned hashes. Before changing a version, read plan/reference.md.
 import { createHash } from 'node:crypto';
 import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -65,6 +65,10 @@ for (const name of ['vision_wasm_internal', 'vision_wasm_nosimd_internal']) {
         await copyFile(join(wasm, `${name}.${extension}`), join(target, 'wasm', `${name}.${extension}`));
     }
 }
+// OpenCV, for following the camera's own motion.
+const opencv = join(here, '../public/opencv');
+await mkdir(opencv, { recursive: true });
+await copyFile(join(dirname(require.resolve('@techstark/opencv-js')), 'opencv.js'), join(opencv, 'opencv.js'));
 for (const [name, model] of Object.entries(MODELS)) await fetchModel(name, model);
 await fetchCharacter();
 console.log('Assets are ready');

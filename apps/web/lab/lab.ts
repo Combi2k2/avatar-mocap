@@ -2,9 +2,17 @@
 // frame: tracking, and the characters seen from the video's camera, stacked for a wide video and side by side
 // for a tall one. Driven through `window.lab`.
 import {
+    areaOf,
+    CameraMotion,
     decodeCaptureLog,
     encodeCaptureLog,
+    inFirst,
+    MOTION_WIDTH,
+    openCvReady,
     PeopleTracker,
+    PictureReader,
+    StillView,
+    type CameraPose,
     type CaptureLog,
     type Device,
     type PersonResult,
@@ -38,6 +46,8 @@ interface LabOptions {
     perPerson?: boolean;
     /** The steadier people tracker (see `PeopleTracker`). On unless false. */
     steady?: boolean;
+    /** Take the camera's own motion out of where the characters stand. Off unless true. */
+    still?: boolean;
     /** A `trackOnly` log of the same section, to redo everything after detection (no hands or face). */
     log?: string;
     /** Draw only this part, seconds into the section; the rest is still solved. */
@@ -89,6 +99,38 @@ function label(context: CanvasRenderingContext2D, text: string, x: number, y: nu
     context.fillText(text, x + 8, y + 17);
 }
 
+/** Loads OpenCV the first time it is needed. */
+async function loadOpenCv() {
+    if (!('cv' in globalThis)) {
+        const script = document.createElement('script');
+        script.src = new URL('opencv/opencv.js', document.baseURI).href;
+        const loaded = once(script, 'load');
+        document.head.append(script);
+        await loaded;
+    }
+    return openCvReady();
+}
+
+/** The edge of the video's picture, where it lies in the still view. */
+function drawPicture(context: CanvasRenderingContext2D, { width, height, x, y }: Layout, show: (x: number, y: number) => [number, number]): void {
+    context.save();
+    context.beginPath();
+    context.rect(x, y, width, height);
+    context.clip();
+    context.beginPath();
+    for (const [u, v] of [[0, 0], [1, 0], [1, 1], [0, 1]] as const) {
+        const [px, py] = show(u, v);
+        context.lineTo(x + px * width, y + py * height);
+    }
+    context.closePath();
+    context.fillStyle = '#ffffff';
+    context.fill();
+    context.strokeStyle = '#9aa39d';
+    context.lineWidth = 2;
+    context.stroke();
+    context.restore();
+}
+
 /** Each panel's size, and where the second one goes. */
 interface Layout {
     width: number;
@@ -107,15 +149,17 @@ function layOut(videoWidth: number, videoHeight: number): Layout {
     return { width: 960, height, x: 0, y: height };
 }
 
-function compose({ width, height, x, y }: Layout): void {
+function compose(layout: Layout, show: ((x: number, y: number) => [number, number]) | null): void {
+    const { width, height, x, y } = layout;
     const context = out.getContext('2d')!;
     context.drawImage(video, 0, 0, width, height);
     context.drawImage(overlay, 0, 0, width, height);
     context.fillStyle = '#eef0ee';
     context.fillRect(x, y, width, height);
+    if (show) drawPicture(context, layout, show);
     context.drawImage(matchedCanvas, x, y, width, height);
     label(context, 'Tracking · grey: people seen, not followed', 0, height - 24);
-    label(context, "Every followed person, seen from the video's camera", x, y + height - 24);
+    label(context, show ? "Camera motion removed · white: the video's picture" : "Every followed person, seen from the video's camera", x, y + height - 24);
 }
 
 async function run(options: LabOptions): Promise<LabResult> {
@@ -206,6 +250,27 @@ async function run(options: LabOptions): Promise<LabResult> {
     const drawFrom = Math.round((options.drawFrom ?? 0) * options.fps);
     const drawTo = options.drawLength === undefined ? count : Math.min(count, drawFrom + Math.round(options.drawLength * options.fps));
 
+    // The camera's motion over the whole clip, and the one view that holds everyone's walk in it.
+    const cameras: CameraPose[] = [];
+    let still: StillView | null = null;
+    if (options.still) {
+        const motion = new CameraMotion((await loadOpenCv()).cv);
+        const reader = new PictureReader();
+        const points: [number, number][] = [];
+        for (let i = drawFrom; i < drawTo; i++) {
+            await seekTo(i);
+            const result = results[i]!;
+            const bodies = result.candidates ?? result.people.flatMap(({ rawFrame }) => rawFrame.pose ?? []);
+            const camera = cameras[i] = motion.update(reader.read(video, MOTION_WIDTH, aspect), bodies.map((body) => body.image));
+            for (const { rawFrame: { pose } } of result.people) {
+                if (pose) points.push(...inFirst(camera.toFirst, pose.image));
+            }
+            say(`Camera motion, frame ${i + 1} of ${drawTo}`);
+        }
+        motion.reset();
+        still = new StillView(areaOf(points));
+    }
+
     // Second pass: solve and draw.
     const people: (Person | null)[] = crowd.map(() => null);
     let hands: readonly (RawHand | undefined)[] = [];
@@ -215,6 +280,7 @@ async function run(options: LabOptions): Promise<LabResult> {
         const drawn = i >= drawFrom;
         if (drawn) await seekTo(i);
         const result = results[i]!;
+        const show = still && cameras[i] ? still.show(cameras[i]!.toFirst) : null;
         const bodies: { slot: number; frame: CaptureFrame; image?: number[] }[] = [];
         people.forEach((_, slot) => {
             const found = result.people.find((p) => p.slot === slot);
@@ -239,7 +305,7 @@ async function run(options: LabOptions): Promise<LabResult> {
             const expression = person.driver.update(t, frame.face);
             crowd[slot]!.apply(retargeted);
             crowd[slot]!.applyFace(expression);
-            if (frame.body) matched.place(slot, person.solver.place(frame)); // a detector blink keeps the last place
+            if (frame.body) matched.place(slot, person.solver.place(frame, show ?? undefined)); // a detector blink keeps the last place
             // What a user does with the Recentre button once they're in place.
             if (slot === 0 && !centred && motion.body.rootPos.some((value) => value !== 0)) {
                 person.retargeter.recentre();
@@ -262,7 +328,7 @@ async function run(options: LabOptions): Promise<LabResult> {
         drawOverlay(overlay, main?.frame.body, result.people[0]?.faceLandmarks, options.hands ? (allHands.length ? allHands : hands) : []);
         drawPeople(overlay, bodies, result.others);
         matched.render();
-        compose(layout);
+        compose(layout, show);
         if (options.onFrame) await options.onFrame(i - drawFrom, out.toDataURL('image/jpeg', 0.88));
         say(`Frame ${i + 1} of ${count} · ${delegate} · ${options.model}`);
     }
@@ -286,6 +352,7 @@ element('run').addEventListener('click', () => {
         model: element<HTMLSelectElement>('model').value as Model,
         hands: element<HTMLInputElement>('hands').checked,
         face: element<HTMLInputElement>('face').checked,
+        still: element<HTMLInputElement>('still').checked,
     })
         .then(({ frames, seconds }) => say(`Done: ${frames} frames in ${seconds.toFixed(0)} s`))
         .catch((error: unknown) => say(String(error)));

@@ -40,13 +40,13 @@ const LANDMARKS: readonly [PlacePart, number][] = [
     ['left_ankle', 27],     ['right_ankle', 28],
 ];
 
-/** The parts the detector sees, not guesses. */
-export function makePlaceFrame(body: CaptureBody | undefined, t: number): PlaceFrame | null {
+/** The parts the detector sees, not guesses. `show`: where a point of the picture goes in the view, when not where it is. */
+export function makePlaceFrame(body: CaptureBody | undefined, t: number, show: (x: number, y: number) => readonly [number, number] = (x, y) => [x, y]): PlaceFrame | null {
     if (!body) return null;
     const { pos2d, observed } = body.landmarks;
     const pts = LANDMARKS.flatMap(([part, i]): PlacePoint[] => observed[i] ? [{
         part,
-        pos: new Vector2(pos2d[i * 2], pos2d[i * 2 + 1]),
+        pos: new Vector2(...show(pos2d[i * 2]!, pos2d[i * 2 + 1]!)),
     }] : []);
     return { pts, t };
 }

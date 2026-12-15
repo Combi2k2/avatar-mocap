@@ -22,8 +22,8 @@ export class TrackSolver {
     }
 
     /** Their camera-view place. */
-    place({ body, t }: CaptureFrame) {
-        return makePlaceFrame(body, t);
+    place({ body, t }: CaptureFrame, show?: (x: number, y: number) => readonly [number, number]) {
+        return makePlaceFrame(body, t, show);
     }
 }
 

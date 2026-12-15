@@ -36,6 +36,7 @@ const model = element<HTMLSelectElement>('model');
 const face = element<HTMLInputElement>('face');
 const hands = element<HTMLInputElement>('hands');
 const steady = element<HTMLInputElement>('steady');
+const still = element<HTMLInputElement>('still');
 const mirror = element<HTMLInputElement>('mirror');
 const peopleCount = element<HTMLSelectElement>('people');
 const framing = element<HTMLSelectElement>('framing');
@@ -71,7 +72,7 @@ function chosenModel(): Model {
 }
 
 function currentConfig(): TrackingConfig {
-    return { ...DEFAULT_TRACKING, model: poseModel, face: face.checked, hands: hands.checked, people: Number(peopleCount.value), steady: steady.checked };
+    return { ...DEFAULT_TRACKING, model: poseModel, face: face.checked, hands: hands.checked, people: Number(peopleCount.value), steady: steady.checked, still: still.checked };
 }
 
 function showCalibration(): void {
@@ -109,9 +110,9 @@ function calibrateStep(body: TrackerResult['people'][number]['capFrame']['body']
     }
 }
 
-function onResult({ timings, people, others }: TrackerResult): void {
+function onResult({ timings, people, others, camera }: TrackerResult): void {
     const { rawFrame: raw, capFrame: frame, faceLandmarks } = people[0]!;
-    const motion = drivePeople(people);
+    const motion = drivePeople(people, camera);
     // Hands only run on some frames, so keep showing the last ones for a moment.
     if (raw.leftHand || raw.rightHand) [lastHands, lastHandsAt] = [[raw.leftHand, raw.rightHand], raw.t];
     else if (raw.t - lastHandsAt > 0.2) lastHands = [];
@@ -231,7 +232,7 @@ videoFile.addEventListener('change', () => {
     if (app.tracker) stopTracking('Stopped');
 });
 
-for (const control of [face, hands, steady]) control.addEventListener('change', () => app.tracker?.configure(currentConfig()));
+for (const control of [face, hands, steady, still]) control.addEventListener('change', () => app.tracker?.configure(currentConfig()));
 model.addEventListener('change', () => {
     poseModel = chosenModel();
     selector = model.value === 'auto' && app.tracker ? new ModelSelector(poseModel, performance.now() / 1000) : null;

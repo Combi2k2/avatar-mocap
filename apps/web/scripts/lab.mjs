@@ -8,6 +8,7 @@
 // --per-person: a person detector finds each person and the pose model looks at one at a time.
 // Better with several people or hard light, and slower.
 // --basic-tracker: follow people by overlap with where they were only (the first tracker), not the steadier one.
+// --still: take the camera's own motion out of where the characters stand.
 // --track-only: stop after tracking and write only the log, which holds every detected body.
 // --from-log <log>: skip tracking and redo everything after it from a --track-only log of the same
 // section. --draw-from and --draw-length (seconds into the section) draw only part of it.
@@ -38,6 +39,7 @@ const { values, positionals } = parseArgs({
         'track-only': { type: 'boolean', default: false },
         'no-limit': { type: 'boolean', default: false },
         'basic-tracker': { type: 'boolean', default: false },
+        still: { type: 'boolean', default: false },
         'from-log': { type: 'string' },
         'draw-from': { type: 'string' },
         'draw-length': { type: 'string' },
@@ -63,6 +65,7 @@ const options = {
     perPerson: values['per-person'],
     trackOnly: values['track-only'],
     limit: !values['no-limit'],
+    still: values.still,
     steady: !values['basic-tracker'],
     ...(values['from-log'] && { log: readFileSync(resolve(values['from-log']), 'utf8') }),
     ...(values['draw-from'] && { drawFrom: Number(values['draw-from']) }),

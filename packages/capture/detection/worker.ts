@@ -2,6 +2,8 @@
 // 0.10.21 loads its WASM with importScripts.
 import { CapturePipeline, type RawFrame } from '../frame/pipeline';
 import { wristInView } from '../frame/tracks';
+import { CameraMotion, MOTION_WIDTH, type CameraPose } from '../motion/camera';
+import { openCvReady, PictureReader } from '../motion/load';
 import { matchFace2Body } from '../track/face';
 import { matchHand2Wrist } from '../track/hand';
 import { PeopleTracker } from '../track/whole';
@@ -15,6 +17,7 @@ type Frame = VideoFrame | ImageBitmap;
 const scope = self as unknown as {
     postMessage(message: FromWorker): void;
     onmessage: ((event: { data: ToWorker }) => void) | null;
+    importScripts(url: string): void;
 };
 
 let models:        ModelSet;
@@ -22,13 +25,29 @@ let config:        TrackingConfig;
 let budget         = new DelegateBudget();
 let tracker        = new PeopleTracker(1);
 let pipelines      = [new CapturePipeline()];  // one per slot
+let assetBase      = '';
+let cameraMotion:  CameraMotion | null = null;  // with `still`
 let frameCount     = 0;
 let lastTimestamp  = -1;                        // ms
+
+const reader = new PictureReader();
+
+/** OpenCV is 10 MB, so it only loads once someone asks for it. */
+async function setStill(still: boolean): Promise<void> {
+    if (!still) {
+        cameraMotion?.reset();
+        cameraMotion = null;
+    } else if (!cameraMotion) {
+        if (!(globalThis as { cv?: unknown }).cv) scope.importScripts(new URL('../opencv/opencv.js', `${assetBase}/`).href);
+        cameraMotion = new CameraMotion((await openCvReady()).cv);
+    }
+}
 
 async function configure(next: TrackingConfig): Promise<void> {
     const { config: used, rebuilt } = await models.apply(config, next);
     if (used.model !== next.model) scope.postMessage({ type: 'model', model: used.model });
     config = used;
+    await setStill(!!config.still);
     const steady = config.steady !== false;
     if (!rebuilt) {
         tracker.setSteady(steady);
@@ -98,6 +117,11 @@ async function track(frame: Frame, t: number, id: number): Promise<void> {
     // 1. Bodies, and who is who.
     const found = pose(models, frame, timestamp, config, !!config.perPerson);
     const poseMs = performance.now() - start;
+    let camera: CameraPose | undefined;
+    if (cameraMotion) {
+        const aspect = 'displayWidth' in frame ? frame.displayWidth / frame.displayHeight : frame.width / frame.height;
+        camera = cameraMotion.update(reader.read(frame, MOTION_WIDTH, aspect), found.map((body) => body.image));
+    }
     const assignments = tracker.assign(t, found.map((body) => body.image));
     const bySlot = pipelines.map((_, slot) => assignments.find((a) => a.slotId === slot));
     // A raw frame per seen person; slot 0 always has one.
@@ -133,6 +157,7 @@ async function track(frame: Frame, t: number, id: number): Promise<void> {
         type: 'result',
         id,
         people,
+        ...(camera && { camera }),
         ...(config.logCandidates && { candidates: found }),
         ...(others.length > 0 && { others }),
         timings: { pose: poseMs, face: faces.ms, hands: handsMs, total: performance.now() - start },
@@ -152,6 +177,7 @@ async function track(frame: Frame, t: number, id: number): Promise<void> {
 async function handle(message: ToWorker): Promise<void> {
     switch (message.type) {
         case 'init':
+            assetBase = message.assetBase;
             models = await ModelSet.load(message.assetBase);
             try {
                 await configure(message.config);

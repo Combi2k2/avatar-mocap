@@ -1,4 +1,5 @@
 // The page side of detection: sends camera or video frames to the worker and hands back results.
+import type { CameraPose } from '../motion/camera';
 import {
     DEFAULT_TRACKING,
     type Device,
@@ -12,6 +13,7 @@ import {
 
 export interface TrackerResult {
     people: PersonResult[];             // people[0] is the main person
+    camera?: CameraPose;                // how the camera moved, with `still`
     others?: number[][];                // bodies seen but not followed, 33 x 4
     timings: Timings;
 }
@@ -127,6 +129,7 @@ export class Tracker {
                 const shown = this.shownAt.get(message.id) ?? performance.now();
                 this.options.onResult({
                     people: message.people,
+                    ...(message.camera && { camera: message.camera }),
                     ...(message.others && { others: message.others }),
                     timings: { ...message.timings, latency: performance.now() - shown },
                 });

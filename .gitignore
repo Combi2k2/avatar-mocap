@@ -6,6 +6,9 @@ coverage/
 tsconfig.tsbuildinfo
 apps/web/public/mediapipe/
 apps/web/public/characters/
+apps/web/public/opencv/
 test-results/
 lab-output/
 lab-videos/
+.venv/
+/motionbert/

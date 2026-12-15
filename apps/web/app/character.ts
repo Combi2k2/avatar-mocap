@@ -1,6 +1,6 @@
 // The characters: one per person followed, each moved by its own solver and face. Person 1's is the
 // main character: the stage fits it, and the calibration and bone mapping are its.
-import type { PersonResult } from '@/capture';
+import { areaOf, inFirst, StillView, type CameraPose, type PersonResult } from '@/capture';
 import type { MotionFrame } from '@/schema';
 import { loadCharacter, makePlaceFrame, type Character } from '@/avatar';
 import { FaceDriver } from '@/face';
@@ -113,8 +113,24 @@ export async function loadCharacters(reload?: number): Promise<void> {
     describeMain();
 }
 
+/** With the camera's motion taken out: the still view, anew each time it is switched on. */
+let still: StillView | null = null;
+
+/** Where the still view shows a point of this picture; undefined when the camera's motion is left in. */
+function stillView(found: readonly PersonResult[], camera: CameraPose | undefined) {
+    if (!camera) {
+        still = null;
+        return undefined;
+    }
+    still ??= new StillView();
+    const seen = found.flatMap(({ rawFrame: { pose } }) => (pose ? inFirst(camera.toFirst, pose.image) : []));
+    still.update(found[0]!.rawFrame.t, areaOf(seen));
+    return still.show(camera.toFirst);
+}
+
 /** Moves each person's character to their tracking and places them as the camera saw them; returns the main person's motion. */
-export function drivePeople(found: readonly PersonResult[]): MotionFrame | undefined {
+export function drivePeople(found: readonly PersonResult[], camera?: CameraPose): MotionFrame | undefined {
+    const show = stillView(found, camera);
     let main: MotionFrame | undefined;
     people.forEach((person, slot) => {
         const one = found.find((candidate) => candidate.slot === slot);
@@ -129,7 +145,7 @@ export function drivePeople(found: readonly PersonResult[]): MotionFrame | undef
         if (retargeter) character.apply(retargeter.apply(motion));
         else if (frame.face && character.hasHead) character.applyHead(new Quaternion().fromArray(frame.face.headRotation));
         character.applyFace(driver.update(frame.t, frame.face));
-        if (frame.body) view.place(slot, makePlaceFrame(frame.body, frame.t)); // a detector blink keeps the last place
+        if (frame.body) view.place(slot, makePlaceFrame(frame.body, frame.t, show)); // a detector blink keeps the last place
         if (slot === 0) main = motion;
     });
     if (people.length) view.render();
