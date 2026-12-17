@@ -1,0 +1,674 @@
+% Project report: Avatar Mocap. Single column, A4. Build: latexmk -pdf report.tex
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{textcomp}
+\usepackage[english]{babel}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,bm}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{caption}
+\usepackage{float}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+% École polytechnique / IP Paris palette.
+\definecolor{xnavy}{HTML}{01426A}
+\definecolor{xred}{HTML}{CE0037}
+\definecolor{xgrey}{HTML}{5B6670}
+
+\hypersetup{colorlinks=true,linkcolor=xnavy,citecolor=xnavy,urlcolor=xnavy}
+\captionsetup{font=small,labelfont={bf,color=xnavy}}
+\setcounter{tocdepth}{1}   % sections only
+% Compact lists and figures.
+\let\olditemize\itemize
+\renewcommand{\itemize}{\olditemize\setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}}
+\setlength{\intextsep}{8pt}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\clip}{\operatorname{clip}}
+\newcommand{\yab}{\emph{Young And Beautiful}}
+
+\begin{document}
+% After babel, which resets these names.
+\renewcommand{\sectionautorefname}{Section}
+\renewcommand{\subsectionautorefname}{Section}
+
+% ================= Cover, abstract and contents =================
+\pagenumbering{gobble}
+\noindent
+\IfFileExists{logo.pdf}{\includegraphics[height=3.2cm]{logo.pdf}}{%
+\IfFileExists{logo.png}{\includegraphics[height=3.2cm]{logo.png}}{}}
+\hfill
+\parbox[b]{8cm}{\raggedleft\color{xgrey}\sffamily CSC\_51073\_EP\\Image Analysis and Computer Vision\\December 2026}
+
+\vspace{1.4cm}
+{\color{xred}\rule{2.2cm}{3pt}}\par\vspace{0.5cm}
+{\fontsize{30}{36}\selectfont\bfseries\sffamily\color{xnavy}Avatar Mocap\par}
+\vspace{0.3cm}
+{\large\sffamily\color{xgrey}Body, hand and face motion from a single camera to any 3D character\par}
+\vspace{0.6cm}
+{\sffamily\bfseries Duc Nguyen \quad Ahmed Bhouri\par}
+\vspace{1.2cm}
+
+\begin{abstract}
+\noindent
+Avatar Mocap turns a video or a live webcam into body, finger, head and face motion on any rigged 3D character. It follows
+several people at once and runs in real time in a web browser. Detected landmarks are linked to people, cleaned, turned into
+joint rotations and transferred to the character; a separate path transfers the face. We replay fixed recordings to measure
+what each change brings. On a hand-held dance duet, matching people to where they are heading raises the share of frames in
+which the second dancer is followed from 48\% to 69\%, and removing the camera's own motion cuts background drift to about a
+third. For depth, the weakest part of single-camera capture, a stereo camera gives the right scale but noisier motion, while
+a model that sees many frames at once more than halves the noise.
+\end{abstract}
+\vspace{0.8cm}
+\tableofcontents
+\clearpage
+\pagenumbering{arabic}
+
+% =====================================================================
+\section{Introduction}
+\label{sec:intro}
+
+A humanoid robot that is pleasant to deal with should nod while listening, turn to whoever is talking and mirror a smile.
+Robots learn such behaviour from data, usually recorded by teleoperation \cite{he2024h2o,fu2024humanplus}. That is slow,
+captures one operator's habits, and rarely shows both sides of an interaction. Videos of people interacting, by contrast, are
+abundant. Turned into motion on a character, they show what one person did and how the other responded. This project builds
+the first half: from video to motion, for everyone in view.
+
+\medskip
+\noindent
+\begin{minipage}[t]{0.6\linewidth}
+\vspace{1cm}
+From one camera we must recover each person's body pose, hands and facial expression in every frame, and map them onto a
+character whose skeleton is not known in advance. Four difficulties dominate (\autoref{fig:office}):
+\begin{itemize}
+    \item \textbf{Missing information.} There is no reliable depth, and limbs are often hidden; the detector guesses them
+    anyway.
+    \item \textbf{Several people.} Detections arrive in no fixed order and must be linked over time.
+    \item \textbf{Noise versus lag.} Smoothing removes jitter but delays real motion.
+    \item \textbf{Arbitrary characters.} Skeletons differ, and many characters have no face controls.
+\end{itemize}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.36\linewidth}
+\vspace{0pt}
+\centering
+\includegraphics[width=\linewidth]{fig/officecrop.jpg}
+\captionof{figure}{A typical failure: the man's arm (green) is joined to the woman's hand, and the table hides their legs.}
+\label{fig:office}
+\end{minipage}
+
+\paragraph{Contributions.}
+\begin{itemize}
+    \item A real-time pipeline for several people in the browser, with a tracker that resists crossings, duplicate bodies and
+    bystanders.
+    \item Removal of a moving camera's own motion, so characters keep their place when the camera pans or walks.
+    \item A body solver that completes hidden limbs, and a transfer of body and face to characters of any build.
+    \item A measured record of what helped and what did not, including stereo and an offline 3D model.
+\end{itemize}
+
+\autoref{sec:related} places the work, \autoref{sec:method} follows the pipeline step by step, \autoref{sec:results}
+measures it in the same order, and \autoref{sec:discussion} discusses what did not help and what remains open.
+
+\clearpage
+% =====================================================================
+\section{Related work}
+\label{sec:related}
+
+\paragraph{Pose estimation.}
+MediaPipe \cite{lugaresi2019mediapipe} runs in the browser. Its body model \cite{bazarevsky2020blazepose} gives 33 landmarks
+with a visibility score and a position in metres, its hand model \cite{zhang2020mediapipehands} 21 points per hand, and its
+face model \cite{kartynnik2019facemesh} 478 points and 52 expression scores named after Apple's ARKit \cite{arkit}. Stronger
+models need more computation: RTMW \cite{jiang2024rtmw} detects the whole body frame by frame, and MotionBERT
+\cite{zhu2023motionbert} lifts a sequence of 2D poses to 3D.
+
+\paragraph{Filtering and tracking.}
+The One Euro filter \cite{casiez2012oneeuro} smooths strongly at rest and lightly in motion; Kalman filters \cite{kalman1960}
+are the probabilistic alternative. Linking detections to people is an assignment problem, solved exactly by the Hungarian
+method \cite{kuhn1955hungarian}. SORT \cite{bewley2016sort} applies it to the overlap between new boxes and predicted ones,
+and BoT-SORT \cite{aharon2022botsort} also corrects the predictions for camera motion.
+
+\paragraph{Camera geometry.}
+The image motion of a planar scene, or of a camera that only turns, is a homography \cite{hartley2004multiple}. It can be
+fitted with RANSAC \cite{fischler1981ransac} to corners \cite{shi1994good} followed by optical flow \cite{lucas1981}. With
+two calibrated cameras \cite{zhang2000calib}, a point seen in both can be triangulated \cite{hartley2004multiple}.
+
+\paragraph{Motion and face transfer.}
+Retargeting was first posed as an optimisation over the whole motion \cite{gleicher1998retargetting}; we use the simpler
+transfer of rotations bone by bone. Faces are commonly animated with blendshapes, a neutral mesh plus weighted offsets
+\cite{lewis2014blendshapes}.
+
+% =====================================================================
+\section{Method}
+\label{sec:method}
+
+\autoref{fig:pipeline} shows the pipeline, and this section follows it step by step. Every step uses only past frames, so it
+runs live. Everything after detection also runs outside the browser on recorded detections, which is how we measure changes in
+\autoref{sec:results}. The main settings are listed in \autoref{app:settings}.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+    node distance=6mm and 6mm,
+    box/.style={draw=xnavy, rounded corners=2pt, fill=xnavy!6, align=center, font=\small\sffamily,
+                minimum height=11mm, text width=22mm},
+    arr/.style={-{Latex[length=2mm]}, thick, xgrey}]
+    \node[box] (src) {Camera or\\video frame};
+    \node[box, right=of src] (det) {Detection\\pose, face, hands};
+    \node[box, right=of det] (fol) {Following people\\predicted boxes};
+    \node[box, right=of fol] (cln) {Cleaning\\checks, One Euro};
+    \node[box, below=of cln] (sol) {Body solver\\states, hidden limbs};
+    \node[box, left=of sol] (lim) {Joint speed\\limiter};
+    \node[box, left=of lim] (ret) {Retargeting\\rest-relative};
+    \node[box, left=of ret] (out) {Character\\placed in view};
+    \node[box, left=of out, dashed, fill=white] (cam) {Camera motion\\(optional)};
+    \node[box, below=of sol, fill=xred!6, draw=xred] (fsc) {Face scores\\minus neutral};
+    \node[box, left=of fsc, fill=xred!6, draw=xred, text width=50mm] (ftr) {Face transfer: blendshapes,\\bones, drawings};
+    \draw[arr] (src) -- (det); \draw[arr] (det) -- (fol); \draw[arr] (fol) -- (cln);
+    \draw[arr] (cln) -- (sol); \draw[arr] (sol) -- (lim); \draw[arr] (lim) -- (ret); \draw[arr] (ret) -- (out);
+    \draw[arr] (cln.east) -- ++(3mm,0) |- (fsc.east);
+    \draw[arr] (fsc) -- (ftr); \draw[arr] (ftr.west) -| (out.south);
+    \draw[arr, dashed] (src.west) -| (cam.north); \draw[arr, dashed] (cam) -- (out);
+\end{tikzpicture}
+\caption{The pipeline. Each person has their own copy of every step after people are told apart. Blue: body; red: face;
+dashed: optional removal of the camera's motion.}
+\label{fig:pipeline}
+\end{figure}
+
+\subsection{From detections to a motion frame}
+\label{sec:representation}
+MediaPipe finds up to three bodies in each frame, and faces and hands every few frames. Its output is points and scores, not
+joint angles (\autoref{fig:detection}), and it jitters, vanishes and changes order from frame to frame.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig/detection.pdf}
+\caption{MediaPipe's output on one webcam frame: (a) body, hands and face; (b) the 21 points of a hand; (c) the 478 points of
+the face; (d) the seven largest expression scores.}
+\label{fig:detection}
+\end{figure}
+
+The rest of the pipeline turns it into one \emph{motion frame} per person, the data structure that drives the character
+(\autoref{fig:motion}). It uses the 24 joints of the SMPL body model \cite{loper2015smpl} plus 15 per hand. Rotations are
+stored relative to a T-pose, so the format does not depend on the character it later drives.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig/motion.pdf}
+\caption{The motion frame. (a) The T-pose that rotations are measured from; bone colours show whether a joint was seen, held
+through a short gap, or inferred. (b) The fields stored for each person.}
+\label{fig:motion}
+\end{figure}
+
+\clearpage
+\subsection{Following several people}
+\label{sec:association}
+The tracker keeps one \emph{slot} per followed person and, in each frame, matches slots to detected bodies with the Hungarian
+method (\autoref{fig:assign}). When two dancers cross, each overlaps the other's last position about equally. We therefore
+compare a detection $B_j$ not with where person $i$ was, but with where they are heading: the predicted box $\hat B_i$ is their
+last box moved on by its recent velocity. The cost of matching them is
+\begin{equation}
+    C_{ij} = \begin{cases} 1-\mathrm{IoU}(\hat B_i, B_j) + 0.5\,\delta_{ij} & \text{if the boxes overlap,}\\
+    1 + \delta_{ij} & \text{if they do not, but } \delta_{ij} < r_i,\\
+    \infty & \text{otherwise,}\end{cases}
+\end{equation}
+where IoU is the overlap of the two boxes (intersection over union), $\delta_{ij}$ the distance between their centres in body
+heights, and $r_i$ the \emph{reach} of the slot. The reach grows from 0.25 to 0.75 body heights with the time the person has
+been lost, so a slot whose person vanishes for a moment does not jump to whoever stands nearest.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[font=\small\sffamily, >={Latex[length=1.6mm]}]
+    % frame t-1 (dashed) and t (solid)
+    \draw[xnavy, dashed, thick] (0,0) rectangle (1.3,2.6); \node[xnavy, above] at (0.65,2.6) {slot 0};
+    \draw[xred, dashed, thick] (2.6,0.1) rectangle (3.7,2.3); \node[xred, above] at (3.15,2.3) {slot 1};
+    \draw[xnavy, thick] (0.3,-0.05) rectangle (1.6,2.5); \node[xnavy] at (0.95,1.25) {$d_1$};
+    \draw[xred, thick] (3.3,0.15) rectangle (4.4,2.35); \node[xred] at (3.85,1.25) {$d_2$};
+    \draw[xgrey, thick] (5.2,0.6) rectangle (5.8,1.8); \node[xgrey] at (5.5,1.2) {$d_3$};
+    \node[xgrey, align=center, font=\scriptsize\sffamily] at (2.9,-0.45) {dashed: slots at $t-1$; solid: detections at $t$};
+    % cost matrix
+    \begin{scope}[shift={(7.2,0.2)}]
+        \node[font=\scriptsize\sffamily] at (1.35,2.45) {$C_{ij}$};
+        \foreach \c/\l in {0/$d_1$,1/$d_2$,2/$d_3$} \node[font=\scriptsize] at (0.45+0.9*\c,2.05) {\l};
+        \node[font=\scriptsize, xnavy] at (-0.4,1.45) {slot 0}; \node[font=\scriptsize, xred] at (-0.4,0.55) {slot 1};
+        \foreach \r/\a/\b/\c in {0/0.27/$\infty$/$\infty$, 1/$\infty$/0.55/$\infty$} {
+            \node[draw=xgrey!50, minimum width=9mm, minimum height=9mm, font=\scriptsize] at (0.45,1.45-0.9*\r) {\a};
+            \node[draw=xgrey!50, minimum width=9mm, minimum height=9mm, font=\scriptsize] at (1.35,1.45-0.9*\r) {\b};
+            \node[draw=xgrey!50, minimum width=9mm, minimum height=9mm, font=\scriptsize] at (2.25,1.45-0.9*\r) {\c};}
+        \draw[xnavy, very thick] (0,1) rectangle (0.9,1.9); \draw[xred, very thick] (0.9,0.1) rectangle (1.8,1);
+        \node[align=left, font=\scriptsize\sffamily, anchor=west, xgrey] at (2.9,1.0) {least total cost:\\slot 0 $\leftarrow d_1$,\\slot 1 $\leftarrow d_2$;\\$d_3$ is new: it takes\\a free slot, if any};
+    \end{scope}
+\end{tikzpicture}
+\caption{Matching slots to detections. Left: where the slots were (dashed) and what is detected now (solid). Right: the cost of
+each pair; the Hungarian method picks the cheapest set of pairs. The costs are only an example.}
+\label{fig:assign}
+\end{figure}
+
+Two filters run before matching. A \emph{ghost}, a partial second copy of a body inside a fuller one, is dropped. A
+\emph{bystander}, much smaller than the people followed and not overlapping them, cannot take a slot. Faces and hands are then
+given to bodies by the same method, using the nose and the wrists.
+
+\subsection{Cleaning the landmarks}
+\label{sec:conditioning}
+Three checks remove wrong poses before any smoothing:
+\begin{itemize}
+    \item \textbf{Validity:} a pose is dropped when its bones are far from the person's usual lengths and the detector is
+    unsure, or when the torso suddenly turns far from the last poses.
+    \item \textbf{Facing:} with one camera, a person seen from behind can look like their mirror image seen from the front.
+    We keep the reading that continues the recent turn, for at most $0.3$\,s.
+    \item \textbf{Speed:} a landmark that jumps impossibly fast is held at its last position.
+\end{itemize}
+Every coordinate $x_t$ then passes through a One Euro filter, a running average whose strength depends on speed:
+\begin{equation}
+    \hat x_t = \alpha\,x_t + (1-\alpha)\,\hat x_{t-1}, \qquad
+    \alpha = \frac{1}{1+1/(2\pi f_c\,\Delta t)},\qquad f_c = f_{\min} + \beta\,\bigl|\hat{\dot x}_t\bigr|.
+\end{equation}
+At rest the cutoff $f_c$ is low and the filter smooths hard; in fast motion it rises and the lag shrinks. A grid search chose
+$f_{\min}=0.5$\,Hz and $\beta=5$.
+
+\clearpage
+\subsection{Solving the body}
+\label{sec:solver}
+The detector's bone lengths vary by 17--20\% between frames, so the solver uses only bone \emph{directions}, on a skeleton of
+fixed lengths.
+
+\paragraph{Joint rotations.}
+Each joint is first \emph{aimed}, by the shortest rotation that puts its bone on the measured direction, and then
+\emph{twisted} about that bone so that the next joint bends the right way.
+
+\paragraph{Trust.}
+A joint becomes trusted when its visibility score reaches $0.45$ and stays trusted until the score falls below $0.3$. With two
+thresholds instead of one, joints at the edge of the picture stop flickering. A joint that is lost is held through a short gap
+and then eased to a resting pose, so nothing pops.
+
+\medskip
+\noindent
+\begin{minipage}[t]{0.64\linewidth}
+\vspace{0pt}
+\paragraph{Hidden elbows and knees.}
+When the shoulder $\bm s$ and wrist $\bm w$ are seen but the elbow is not, the two bone lengths $\ell_1$ and $\ell_2$ place the
+elbow on a circle (\autoref{fig:elbow}). We take the point of that circle on the side where elbows bend:
+\begin{equation}
+    \bm m = \bm s + x\,\hat{\bm e} + \sqrt{\ell_1^2-x^2}\;\hat{\bm b}, \qquad x=\frac{d^2+\ell_1^2-\ell_2^2}{2d},
+\end{equation}
+with $d$ the distance from shoulder to wrist, $\hat{\bm e}$ the unit direction between them, and $\hat{\bm b}$ the unit bend
+direction at right angles to it. Knees are completed in the same way.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.32\linewidth}
+\vspace{0pt}
+\centering
+\includegraphics[width=\linewidth]{fig/elbow.pdf}
+\captionof{figure}{A hidden elbow $\bm m$ lies on the circle where the spheres around the shoulder $\bm s$ and the wrist $\bm w$
+meet.}
+\label{fig:elbow}
+\end{minipage}
+
+\paragraph{Speed limiter.}
+On dance clips, 18--20\% of the solved joint rotations still turned more than $20^\circ$ in one frame. The last step caps how
+fast each joint may turn. The cap rises gradually, so a real fast move ramps up instead of being cut off.
+
+\subsection{Moving the character}
+\label{sec:retarget}
+\noindent
+\begin{minipage}[t]{0.54\linewidth}
+\vspace{0pt}
+\paragraph{Retargeting.}
+A character's bones are matched to the 24 joints by name, or by shape when the names mean nothing. Each bone $b$ then makes the
+same turn as the user's joint, starting from its own rest pose (\autoref{fig:retarget}):
+\begin{equation}
+    W_b = F^{-1}\,W^{\text{user}}_{j(b)}\,F\;W^{\text{rest}}_b,
+\end{equation}
+where $W^{\text{user}}_{j(b)}$ is the world rotation of the matching joint, $W^{\text{rest}}_b$ the bone's rest rotation, and
+$F$ the rotation that makes the character face forward. Only rotations change, so no tuning per character is needed.
+\end{minipage}\hfill
+\begin{minipage}[t]{0.42\linewidth}
+\vspace{0pt}
+\centering
+\includegraphics[width=\linewidth]{fig/retarget.pdf}
+\captionof{figure}{The same joint rotations on three skeletons. Each starts from its own rest pose and keeps its own
+proportions.}
+\label{fig:retarget}
+\end{minipage}
+
+\paragraph{Placement.}
+To stand on the video, each character is scaled by $s=\sqrt{A_{\text{seen}}/A_{\text{own}}}$, which compares the area the
+person covers in the picture with the area the character covers. Scaling by $s$ looks the same as standing $1/s$ times as far
+away, so we move the character in depth instead of resizing it: people further from the camera stand further back.
+
+\clearpage
+\subsection{Removing the camera's motion}
+\label{sec:camera}
+Placement works in the picture, so when the camera pans, every character slides with it. An optional step measures the
+camera's motion on the background and takes it out, in four stages.
+\begin{enumerate}
+    \setlength{\itemsep}{1pt}
+    \item Mask out every person, and find up to 400 Shi--Tomasi corners \cite{shi1994good} in the rest of the picture.
+    \item Follow them into the next frame with pyramidal Lucas--Kanade optical flow \cite{lucas1981,bouguet2001}.
+    \item Fit a homography $H_t$ with RANSAC \cite{fischler1981ransac}, and skip the step when fewer than 12 corners agree.
+    \item Keep only its shift, turn and zoom $S_t$, and chain the steps: $M_t=M_{t-1}S_t^{-1}$.
+\end{enumerate}
+$M_t$ maps the current frame into the first one, where the characters are placed, so they stand still while the picture moves.
+The fourth stage matters. A homography is exact only for a flat scene or a camera that turns on the spot; a hand-held camera
+also walks, and chained full homographies distort more and more until they break. Shift, turn and zoom alone only drift slowly.
+This option uses OpenCV \cite{bradski2000opencv}, loaded only when the option is on.
+
+\subsection{Transferring the face}
+\label{sec:face}
+Expression scores are biased: a relaxed face may already score 0.3 on a smile. We therefore measure each score $s_i$ relative to
+the person's neutral $m_i$, its running median (\autoref{fig:neutral}):
+\begin{equation}
+    r_i = \clip\!\left(\frac{s_i - m_i}{\max(1-m_i,\,0.2)},\,0,\,1\right).
+\end{equation}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig/neutral.pdf}
+\caption{Removing the neutral on the webcam clip. The raw score of a relaxed eye sits near 0.37 (grey). Measured against the
+running median (dashed), it is zero at rest and rises only when the eye squints (red).}
+\label{fig:neutral}
+\end{figure}
+
+Each part of the face then uses the best control the character offers:
+\begin{itemize}
+    \item \textbf{ARKit blendshapes:} the weights are copied.
+    \item \textbf{Other named expressions:} simple recipes, for example \emph{happy} from the two smile scores.
+    \item \textbf{Jaw and eye bones only:} the bones are turned from the jaw and gaze scores.
+    \item \textbf{Painted faces:} the closest drawing is shown, and changed only when another is clearly better.
+\end{itemize}
+
+\subsection{Optional sources of better 3D}
+\label{sec:offlinepose}
+Depth from one picture is unreliable, so we tried two other sources, both feeding the same solver. For \textbf{video files},
+RTMW's 2D keypoints are lifted to 3D by MotionBERT over windows of 243 frames; this needs future frames, so it cannot run live.
+With a \textbf{stereo camera}, the body is detected in both views and each landmark triangulated.
+
+\clearpage
+% =====================================================================
+\section{Results}
+\label{sec:results}
+
+\subsection{How we measure}
+Our footage has no 3D ground truth. We detect each recording once, then replay the detections with one switch changed. The
+recordings are four dance clips, a webcam clip, and \yab, a 79\,s hand-held duet. Automatic scorers count sudden joint turns,
+jitter, coverage and identity swaps, and most changes were also judged blind. These scores measure \emph{stability}, not
+accuracy.
+
+\subsection{Cleaning and solving}
+\autoref{tab:smoothing} compares filter settings. The chosen one removes most of the shake at rest and lags one frame; a fixed
+filter as smooth at rest lags behind every move (\autoref{fig:oneeuro}).
+
+\begin{table}[h]
+\centering\small
+\caption{Smoothing on the webcam clip: shake at rest (median pixels per frame) and lag in motion.}
+\label{tab:smoothing}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Setting ($f_{\min}$ / $\beta$) & Shoulder / right elbow / right wrist & Lag \\
+\midrule
+raw & 3.1 / 4.1 / 10.7 & -- \\
+2\,Hz / 0.5 & 1.1 / 1.9 / 4.1 & 1 frame \\
+\textbf{0.5\,Hz / 5 (chosen)} & \textbf{0.4 / 0.9 / 2.1} & \textbf{1 frame} \\
+0.3\,Hz / 0.5 & 0.3 / 0.5 / 1.0 & 3 frames (220\,ms) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.86\linewidth]{fig/oneeuro}
+\caption{A wrist's horizontal position: the fixed filter lags (orange), the One Euro filter keeps up (blue).}
+\label{fig:oneeuro}
+\end{figure}
+
+Two trust thresholds instead of one cut an elbow's flickers between seen and unseen from 16 to 4 (\autoref{fig:trust}).
+Completing hidden limbs guides each arm for about 820 more frames. The speed limiter cut the 99th percentile of sudden changes in
+joint motion on dance from $139^\circ$ to $62^\circ$.
+
+\subsection{Following several people}
+\label{sec:people}
+We replayed \yab, where two dancers cross in front of a few bystanders, with plain box overlap and with our tracker
+(\autoref{tab:association}). The second dancer has a character in about 70\% of frames instead of under 50\%. In 34 frames
+checked by hand, with two dancers each, the right character was on the right dancer 48 times out of 68 instead of 36.
+
+\begin{table}[h]
+\centering\small
+\caption{Tracking on \yab, replaying the same detections.}
+\label{tab:association}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+& Plain box overlap & Our tracker \\
+\midrule
+Second dancer covered, 24 / 30 frames per second & 49\% / 48\% & \textbf{71\% / 69\%} \\
+Automatic swap count, 24 / 30 frames per second & 5 / 2 & 1 / 2 \\
+Hand check, right / wrong / missing & 36 / 11 / 21 & \textbf{48 / 5 / 15} \\
+Synthetic crossing, frames on the wrong person & 48 & \textbf{0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\autoref{tab:parts} tests the parts separately, at 24 frames per second. Prediction with the limited reach cut the automatic swap
+count from 5 to 2, and the ghost filter alone raised coverage from 49\% to 72\%. All this is one clip, also used to choose the
+settings, and the hand check was not blind.
+
+\subsection{Removing the camera's motion}
+\label{sec:cameraresults}
+To measure drift independently, we matched SIFT features \cite{lowe2004sift} on the background between frames up to 10\,s apart,
+and measured how far each method puts a point from where it really is (\autoref{tab:drift}).
+
+\begin{table}[h]
+\centering\small
+\caption{Background drift on \yab: median error, \% of picture height.}
+\label{tab:drift}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Time apart & 0.5\,s & 1\,s & 3\,s & 10\,s \\
+\midrule
+No correction & 7.4 & 11.0 & 17.7 & 25.4 \\
+Chained full homographies & 0.8 & 1.1 & 1.5 & 4.7 \\
+\textbf{Chained shift, turn and zoom} & 2.6 & 3.1 & 4.5 & 8.2 \\
+\midrule
+Frame pairs measured & 79 & 53 & 25 & 18 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Removing the camera's motion cuts the drift to about a third. Full homographies are more accurate while they last, but their
+chain broke down after about 45\,s; shift, turn and zoom stayed usable over the whole clip. \autoref{fig:camera} shows the
+effect. The correction adds about 10\,ms per frame.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig/camera.jpg}
+\caption{One frame of \yab{} with the camera's motion left in (left) and removed (right). Top: tracking; bottom: characters. The
+white area is the current picture, inside the first frame's view.}
+\label{fig:camera}
+\end{figure}
+
+\subsection{Better 3D}
+\label{sec:stereoresults}
+\paragraph{Offline model.}
+On a 10\,s crossing of two dancers, a limb turns by a median of about $7^\circ$ between frames with MediaPipe, $15$--$17^\circ$
+with the 3D output of RTMW, which sees one frame at a time, and only about $3^\circ$ with MotionBERT, which sees many
+(\autoref{tab:pose}). Calmer is not always more correct: errors in the 2D keypoints are carried into 3D.
+
+\paragraph{Stereo camera.}
+Stereo gets the scale right: a person standing on a mark at 2.0\,m was measured at 1.985\,m, and limb lengths are closer to the
+expected ones (\autoref{tab:stereo}). But depth becomes much noisier, because at 2\,m a single pixel of disparity is worth
+6.2\,cm. It also halves the frame rate, so stereo is off by default.
+
+\begin{table}[h]
+\centering\small
+\caption{One camera against stereo, on the same 531 frames from a ZED 2i.}
+\label{tab:stereo}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Metric & MediaPipe (mono) & Stereo (DLT) \\
+\midrule
+Bone length error vs expected (cm) & 5.8 & \textbf{3.3} \\
+Arm jitter at rest along depth (mm / frame) & \textbf{10.9} & 70.4 \\
+Arm jitter at rest across, $x$ / $y$ (mm / frame) & 5.7 / 5.0 & 6.2 / 5.8 \\
+Frame rate (FPS) & \textbf{29.9} & 15.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Demos and speed}
+\autoref{fig:demos} shows one frame of each demo. Detection sets the speed. With MediaPipe's lighter models the app runs at the
+camera's rate; the heavy models take about 0.14\,s per frame, and the offline path about 1.4\,s.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig/dance.jpg}\\[4pt]
+\includegraphics[width=\linewidth]{fig/webcam.jpg}
+\caption{Top: a dance duet through the offline path, on two game characters. Bottom: a webcam clip through the live pipeline,
+on two stylised characters.}
+\label{fig:demos}
+\end{figure}
+
+% =====================================================================
+\section{Discussion}
+\label{sec:discussion}
+
+\paragraph{What did not help.}
+Several ideas were built, measured, and then removed or left off:
+\begin{itemize}
+    \item \textbf{Recognising people by their clothes} removed all swaps on one clip, but needs the whole video in advance.
+    \item \textbf{Detecting each person in their own crop} was slower, and worse on floor poses.
+    \item \textbf{Camera motion inside the tracker}, as in BoT-SORT, added a swap on our clip.
+    \item \textbf{Re-aligning the camera to earlier frames} made the drift slightly worse.
+    \item \textbf{Refining poses by least squares} showed no gain in 3D.
+\end{itemize}
+
+\paragraph{Limitations.}
+\begin{itemize}
+    \item Without ground truth we measure stability, not accuracy.
+    \item People who cross while one is hidden can still swap, and the tracker's gains were measured on one clip.
+    \item Camera removal drifts by about 8\% of the picture height in 10\,s, and was not tested with a webcam.
+    \item Strong backlight, floor work and upside-down poses defeat the detector, and no later step can recover a person it
+    misses.
+\end{itemize}
+
+% =====================================================================
+\section{Conclusion}
+Avatar Mocap turns ordinary video into body, hand, head and face motion on characters of any build, for several people at
+once, in a browser. Two lessons stand out. First, depth from a single frame is the weakest link: more smoothing, a stronger
+single-frame model and stereo did not fix it, while a model that sees many frames helped markedly. Second, box overlap is not
+enough to follow people who cross: predicting where they are heading, and ignoring duplicates and bystanders, helps clearly.
+Classic tools, corners, optical flow and robust fitting, were enough to make hand-held footage usable.
+
+To reach training data for robots, the next steps are to move the motion onto a real humanoid's joints and face, to pair two
+people's motion as action and response, and to annotate a small set of frames so that accuracy can be measured too.
+
+% =====================================================================
+\begin{thebibliography}{99}\small\setlength{\itemsep}{0pt}\setlength{\parsep}{0pt}
+\bibitem{aharon2022botsort} N.~Aharon, R.~Orfaig, B.-Z.~Bobrovsky. BoT-SORT: Robust associations multi-pedestrian tracking. arXiv:2206.14651, 2022.
+\bibitem{arkit} Apple. ARFaceAnchor.BlendShapeLocation. ARKit documentation.
+\bibitem{bazarevsky2020blazepose} V.~Bazarevsky et al. BlazePose: On-device real-time body pose tracking. CVPR Workshops, 2020.
+\bibitem{bewley2016sort} A.~Bewley, Z.~Ge, L.~Ott, F.~Ramos, B.~Upcroft. Simple online and realtime tracking. ICIP, 2016.
+\bibitem{bouguet2001} J.-Y.~Bouguet. Pyramidal implementation of the affine Lucas Kanade feature tracker. Intel, 2001.
+\bibitem{casiez2012oneeuro} G.~Casiez, N.~Roussel, D.~Vogel. 1\,\texteuro{} filter: A simple speed-based low-pass filter for noisy input in interactive systems. CHI, 2012.
+\bibitem{fischler1981ransac} M.~A.~Fischler, R.~C.~Bolles. Random sample consensus. Communications of the ACM 24(6), 1981.
+\bibitem{fu2024humanplus} Z.~Fu, Q.~Zhao, Q.~Wu, G.~Wetzstein, C.~Finn. HumanPlus: Humanoid shadowing and imitation from humans. CoRL, 2024.
+\bibitem{gleicher1998retargetting} M.~Gleicher. Retargetting motion to new characters. SIGGRAPH, 1998.
+\bibitem{hartley2004multiple} R.~Hartley, A.~Zisserman. Multiple View Geometry in Computer Vision, 2nd ed. Cambridge University Press, 2004.
+\bibitem{he2024h2o} T.~He et al. Learning human-to-humanoid real-time whole-body teleoperation. IROS, 2024.
+\bibitem{jiang2024rtmw} T.~Jiang, X.~Xie, Y.~Li. RTMW: Real-time multi-person 2D and 3D whole-body pose estimation. arXiv:2407.08634, 2024.
+\bibitem{kalman1960} R.~E.~Kalman. A new approach to linear filtering and prediction problems. J. Basic Engineering 82(1), 1960.
+\bibitem{kartynnik2019facemesh} Y.~Kartynnik et al. Real-time facial surface geometry from monocular video on mobile GPUs. CVPR Workshops, 2019.
+\bibitem{kuhn1955hungarian} H.~W.~Kuhn. The Hungarian method for the assignment problem. Naval Research Logistics Quarterly 2, 1955.
+\bibitem{lewis2014blendshapes} J.~P.~Lewis et al. Practice and theory of blendshape facial models. Eurographics STAR, 2014.
+\bibitem{loper2015smpl} M.~Loper et al. SMPL: A skinned multi-person linear model. ACM TOG, 2015.
+\bibitem{lowe2004sift} D.~G.~Lowe. Distinctive image features from scale-invariant keypoints. IJCV 60(2), 2004.
+\bibitem{lucas1981} B.~D.~Lucas, T.~Kanade. An iterative image registration technique with an application to stereo vision. IJCAI, 1981.
+\bibitem{lugaresi2019mediapipe} C.~Lugaresi et al. MediaPipe: A framework for building perception pipelines. arXiv:1906.08172, 2019.
+\bibitem{bradski2000opencv} G.~Bradski. The OpenCV library. Dr.\ Dobb's Journal of Software Tools, 2000.
+\bibitem{shi1994good} J.~Shi, C.~Tomasi. Good features to track. CVPR, 1994.
+\bibitem{zhang2000calib} Z.~Zhang. A flexible new technique for camera calibration. IEEE TPAMI 22(11), 2000.
+\bibitem{zhang2020mediapipehands} F.~Zhang et al. MediaPipe Hands: On-device real-time hand tracking. arXiv:2006.10214, 2020.
+\bibitem{zhu2023motionbert} W.~Zhu et al. MotionBERT: A unified perspective on learning human motion representations. ICCV, 2023.
+\end{thebibliography}
+
+% =====================================================================
+\appendix
+\renewcommand{\sectionautorefname}{Appendix}
+
+\section{Settings}
+\label{app:settings}
+
+\begin{table}[H]
+\centering\small
+\caption{Main constants, in the order of the pipeline.}
+\label{tab:settings}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Step & Setting \\
+\midrule
+Following people & Boxes overlap from IoU 0.1; velocity used for at most 0.3\,s; a slot is freed after 1\,s without a match. \\
+Ghosts & One of two boxes is dropped at IoU 0.7, or when 80\% of it lies inside the other. \\
+Bystanders & Less than 0.6 times the height of the people followed. \\
+Validity check & Ten bones against their median; off when 1.5 times too long or short; dropped with five bones off, or three
+when the detector is unsure. Torso turns above $75^\circ$ are dropped unless they last 0.15\,s. \\
+One Euro filter & $f_{\min}=0.5$\,Hz, $\beta=5$. \\
+Trust & In at visibility 0.45, out at 0.3. \\
+Speed limiter & Swing $540^\circ$/s for the trunk, $2880^\circ$/s for limbs, $4320^\circ$/s for hands and feet; twist
+$720^\circ$/s. \\
+Placement & Scale eased over 0.5\,s; $40^\circ$ vertical field of view assumed. \\
+Camera motion & Pictures 640 pixels wide; 400 corners; RANSAC threshold 2 pixels; at least 12 inliers; a step that moves a
+corner of the picture by more than a fifth of it is skipped. \\
+Face & Neutral trusted after 30 frames; scores smoothed over 0.04\,s; blinks not smoothed. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Additional measurements}
+\label{app:measurements}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.85\linewidth]{fig/trust}
+\caption{Trust in the right elbow on the webcam clip. Top: its visibility score. Bottom: when it is trusted (filled). One
+threshold at 0.45 flickers; two do not.}
+\label{fig:trust}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{The tracker, one part at a time, on \yab{} at 24 frames per second.}
+\label{tab:parts}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Parts switched on & Automatic swap count & Second dancer covered \\
+\midrule
+None (plain box overlap) & 5 & 49\% \\
+Prediction only & 5 & 49\% \\
+Prediction and limited reach & 2 & 50\% \\
+Ghost filter only & 6 & 72\% \\
+Bystander filter only & 4 & 48\% \\
+\textbf{All together} & \textbf{1} & \textbf{71\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering\small
+\caption{Detections on a 10\,s crossing of two dancers; ranges over the two. 2D jitter is the frame-to-frame acceleration of
+limb landmarks, in torso lengths per frame$^2$.}
+\label{tab:pose}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Model & 2D jitter, median & 3D limb turn, median & 3D limb turn, 90th percentile \\
+\midrule
+MediaPipe (heavy) & 0.054--0.061 & $7.1$--$7.3^\circ$ & $23$--$24^\circ$ \\
+RTMW, 3D output & 0.056--0.067 & $15$--$17^\circ$ & $51$--$55^\circ$ \\
+\textbf{RTMW and MotionBERT} & 0.056--0.067 & $\bm{3.0}$--$\bm{3.3^\circ}$ & $\bm{12^\circ}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}
